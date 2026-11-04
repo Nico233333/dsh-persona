@@ -1,0 +1,396 @@
+/**
+ * User-level persona storage.
+ *
+ * Layout (defaults to `~/.dsh-persona`, overridable through `DSH_PERSONA_DIR`):
+ *
+ *   config.json      reserved preferences
+ *   state.json       { activePersonaId, updatedAt }
+ *   overrides.json   { [sessionId]: { personaId, setAt } }
+ *   stats.json       { [cardId]: { activations, lastActivatedAt } }
+ *   personas/        one `<id>.md` per card
+ *   drafts/          one `<id>.md` per draft (`draft: true`)
+ *   sources/         `<id>.raw` original import text
+ *   avatars/         optional card images
+ *
+ * All methods are synchronous: the files are small, and the prompt section
+ * needs a synchronous read on every assembly.
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { parseCard, serializeCard, slugify } from './cards.js';
+
+const MAX_RAW_BYTES = 200 * 1024;
+const DEFAULT_EXAMPLES = ['once', 'always', 'off'];
+
+/** @param {unknown} value @param {number} fallback */
+function clampString(value, fallback = '') {
+  return typeof value === 'string' ? value : fallback;
+}
+
+/** @param {unknown} value @returns {string[]} */
+function toStringArray(value) {
+  return Array.isArray(value) ? value.map((item) => String(item)).filter((item) => item.length > 0) : [];
+}
+
+export class PersonaStore {
+  /** @param {{ dir?: string }} [options] */
+  constructor(options = {}) {
+    const dir = options.dir
+      || (typeof process.env.DSH_PERSONA_DIR === 'string' && process.env.DSH_PERSONA_DIR.trim().length > 0
+        ? process.env.DSH_PERSONA_DIR.trim()
+        : join(homedir(), '.dsh-persona'));
+    this.root = dir;
+    this.personasDir = join(dir, 'personas');
+    this.draftsDir = join(dir, 'drafts');
+    this.sourcesDir = join(dir, 'sources');
+    this.avatarsDir = join(dir, 'avatars');
+    this.statePath = join(dir, 'state.json');
+    this.overridesPath = join(dir, 'overrides.json');
+    this.statsPath = join(dir, 'stats.json');
+    this.ensureDirs();
+  }
+
+  /** Create the directory skeleton; safe to call repeatedly. */
+  ensureDirs() {
+    for (const dir of [this.root, this.personasDir, this.draftsDir, this.sourcesDir, this.avatarsDir]) {
+      mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  /** @param {string} file @param {unknown} fallback */
+  readJson(file, fallback) {
+    try {
+      const text = readFileSync(file, 'utf8');
+      const parsed = JSON.parse(text);
+      return parsed === null || typeof parsed !== 'object' ? fallback : parsed;
+    } catch {
+      return fallback;
+    }
+  }
+
+  /** @param {string} file @param {unknown} value */
+  writeJson(file, value) {
+    mkdirSync(dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    renameSync(temp, file);
+  }
+
+  /** @returns {{ activePersonaId: string|null, updatedAt: string|null }} */
+  state() {
+    const raw = this.readJson(this.statePath, {});
+    return {
+      activePersonaId: typeof raw.activePersonaId === 'string' && raw.activePersonaId.length > 0 ? raw.activePersonaId : null,
+      updatedAt: clampString(raw.updatedAt) || null,
+    };
+  }
+
+  /** @returns {Record<string, { personaId: string, setAt: string }>} */
+  overrides() {
+    const raw = this.readJson(this.overridesPath, {});
+    const out = {};
+    for (const [sessionId, value] of Object.entries(raw)) {
+      if (value === null || typeof value !== 'object') continue;
+      if (typeof value.personaId !== 'string' || value.personaId.length === 0) continue;
+      out[sessionId] = { personaId: value.personaId, setAt: clampString(value.setAt) };
+    }
+    return out;
+  }
+
+  /** @returns {Record<string, { activations: number, lastActivatedAt: string|null }>} */
+  stats() {
+    const raw = this.readJson(this.statsPath, {});
+    const out = {};
+    for (const [cardId, value] of Object.entries(raw)) {
+      if (value === null || typeof value !== 'object') continue;
+      out[cardId] = {
+        activations: Number.isFinite(value.activations) ? Number(value.activations) : 0,
+        lastActivatedAt: clampString(value.lastActivatedAt) || null,
+      };
+    }
+    return out;
+  }
+
+  /** @param {string} cardId */
+  bumpStat(cardId) {
+    const stats = this.stats();
+    const current = stats[cardId] ?? { activations: 0, lastActivatedAt: null };
+    stats[cardId] = { activations: current.activations + 1, lastActivatedAt: new Date().toISOString() };
+    this.writeJson(this.statsPath, stats);
+  }
+
+  /** @param {string} dir @returns {string[]} file stems of `.md` files */
+  listIds(dir) {
+    try {
+      return readdirSync(dir)
+        .filter((name) => name.endsWith('.md'))
+        .map((name) => name.slice(0, -3));
+    } catch {
+      return [];
+    }
+  }
+
+  /** @param {string} id @returns {boolean} */
+  hasPersona(id) {
+    return existsSync(join(this.personasDir, `${id}.md`));
+  }
+
+  /** @param {string} id @returns {boolean} */
+  hasDraft(id) {
+    return existsSync(join(this.draftsDir, `${id}.md`));
+  }
+
+  /**
+   * Read and normalize one card file.
+   * @param {string} dir directory holding the card.
+   * @param {string} id file stem.
+   * @returns {Record<string, any>} normalized card.
+   */
+  readCard(dir, id) {
+    const file = join(dir, `${id}.md`);
+    const parsed = parseCard(readFileSync(file, 'utf8'), id);
+    const meta = parsed.meta ?? {};
+    const options = meta.options ?? {};
+    const source = meta.source ?? {};
+    const extraction = meta.extraction ?? null;
+    return {
+      id,
+      name: clampString(meta.name) || id,
+      description: clampString(meta.description),
+      tags: toStringArray(meta.tags),
+      avatar: clampString(meta.avatar),
+      enabled: meta.enabled !== false,
+      draft: meta.draft === true,
+      options: {
+        examples: DEFAULT_EXAMPLES.includes(options.examples) ? options.examples : 'once',
+        opening: options.opening === 'off' ? 'off' : 'context',
+      },
+      createdAt: clampString(meta.createdAt) || null,
+      updatedAt: clampString(meta.updatedAt) || null,
+      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin) },
+      extraction: extraction !== null && typeof extraction === 'object'
+        ? {
+          mode: extraction.mode === 'augment' ? 'augment' : 'strict',
+          inferred: toStringArray(extraction.inferred),
+          at: clampString(extraction.at) || null,
+        }
+        : null,
+      sections: parsed.sections,
+      lore: parsed.lore,
+      file,
+    };
+  }
+
+  /**
+   * @param {string} id persona id.
+   * @returns {Record<string, any>|null} normalized card, or null when absent.
+   */
+  getCard(id) {
+    if (typeof id !== 'string' || id.length === 0 || !this.hasPersona(id)) return null;
+    return this.readCard(this.personasDir, id);
+  }
+
+  /** @returns {Array<Record<string, any>>} every readable persona card. */
+  listCards() {
+    const cards = [];
+    for (const id of this.listIds(this.personasDir)) {
+      try {
+        cards.push(this.readCard(this.personasDir, id));
+      } catch {
+        cards.push({ id, name: id, broken: true, description: '', tags: [], enabled: false, sections: {}, lore: [] });
+      }
+    }
+    return cards.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  }
+
+  /** @returns {Array<Record<string, any>>} every readable draft. */
+  listDrafts() {
+    const drafts = [];
+    for (const id of this.listIds(this.draftsDir)) {
+      try {
+        drafts.push(this.readCard(this.draftsDir, id));
+      } catch {
+        drafts.push({ id, name: id, broken: true, description: '', tags: [], enabled: false, sections: {}, lore: [] });
+      }
+    }
+    return drafts.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+  }
+
+  /**
+   * Resolve the effective persona for a session.
+   * @param {string|undefined} sessionId
+   * @returns {{ personaId: string, scope: 'session'|'global' }|null}
+   */
+  effective(sessionId) {
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      const override = this.overrides()[sessionId];
+      if (override !== undefined && this.hasPersona(override.personaId)) {
+        return { personaId: override.personaId, scope: 'session' };
+      }
+    }
+    const state = this.state();
+    if (state.activePersonaId !== null && this.hasPersona(state.activePersonaId)) {
+      return { personaId: state.activePersonaId, scope: 'global' };
+    }
+    return null;
+  }
+
+  /** @param {string|null} cardId */
+  setGlobal(cardId) {
+    this.writeJson(this.statePath, { activePersonaId: cardId, updatedAt: new Date().toISOString() });
+    if (typeof cardId === 'string' && cardId.length > 0) this.bumpStat(cardId);
+  }
+
+  /** @param {string} sessionId @param {string} cardId */
+  setSession(sessionId, cardId) {
+    const overrides = this.overrides();
+    overrides[sessionId] = { personaId: cardId, setAt: new Date().toISOString() };
+    this.writeJson(this.overridesPath, overrides);
+    this.bumpStat(cardId);
+  }
+
+  /** @param {string} sessionId */
+  clearSession(sessionId) {
+    const overrides = this.overrides();
+    if (overrides[sessionId] === undefined) return;
+    delete overrides[sessionId];
+    this.writeJson(this.overridesPath, overrides);
+  }
+
+  /** @param {string} base @returns {string} an id unused by both personas and drafts. */
+  uniqueId(base) {
+    const taken = new Set([...this.listIds(this.personasDir), ...this.listIds(this.draftsDir)]);
+    if (!taken.has(base)) return base;
+    for (let index = 2; index < 1000; index += 1) {
+      const candidate = `${base}-${index}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+    return `${base}-${Date.now().toString(36)}`;
+  }
+
+  /**
+   * Write one normalized card file atomically.
+   * @param {string} dir target directory.
+   * @param {Record<string, any>} card card to write.
+   */
+  writeCard(dir, card) {
+    const file = join(dir, `${card.id}.md`);
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, serializeCard(card), 'utf8');
+    renameSync(temp, file);
+  }
+
+  /** @param {string} id draft id. @param {string} raw original text. */
+  writeSource(id, raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return;
+    const clipped = raw.length > MAX_RAW_BYTES ? raw.slice(0, MAX_RAW_BYTES) : raw;
+    writeFileSync(join(this.sourcesDir, `${id}.raw`), clipped, 'utf8');
+  }
+
+  /** @param {string} id draft id. @returns {string|null} original text when present. */
+  readSource(id) {
+    try {
+      return readFileSync(join(this.sourcesDir, `${id}.raw`), 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Create a draft from the model's extraction result.
+   * @param {{ name: string, description?: string, tags?: string[], mode?: string, inferred?: string[],
+   *   sections?: Record<string, string>, lore?: Array<Record<string, any>>,
+   *   source?: { kind?: string, name?: string, raw?: string } }} payload
+   * @returns {{ draftId: string, path: string, warnings: string[], missing: string[] }}
+   */
+  saveDraft(payload) {
+    const now = new Date().toISOString();
+    const name = clampString(payload.name).trim();
+    if (name.length === 0) throw new Error('persona_save_draft: `name` is required');
+    const mode = payload.mode === 'augment' ? 'augment' : 'strict';
+    const id = this.uniqueId(slugify(name));
+    const sections = {};
+    for (const [key, value] of Object.entries(payload.sections ?? {})) {
+      if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
+    }
+    const warnings = [];
+    const missing = [];
+    for (const [key, title] of [['identity', '身份与背景'], ['personality', '性格与行为准则'], ['style', '语言风格'], ['boundaries', '禁忌与边界']]) {
+      if (sections[key] === undefined) missing.push(title);
+    }
+    if (mode === 'strict' && Array.isArray(payload.inferred) && payload.inferred.length > 0) {
+      warnings.push('strict 模式忽略 AI 推断标记：这些字段按原文处理');
+    }
+    const lore = [];
+    for (const entry of Array.isArray(payload.lore) ? payload.lore : []) {
+      const title = clampString(entry?.title).trim();
+      const content = clampString(entry?.content).trim();
+      if (title.length === 0 || content.length === 0) {
+        warnings.push('忽略一条缺少标题或正文的设定条目');
+        continue;
+      }
+      const keys = toStringArray(entry.keys);
+      const entryMode = ['keyword', 'always', 'off'].includes(entry.mode) ? entry.mode : 'keyword';
+      if (entryMode === 'keyword' && keys.length === 0) warnings.push(`设定条目「${title}」缺少关键词，已按常驻处理`);
+      lore.push({ title, keys, mode: entryMode === 'keyword' && keys.length === 0 ? 'always' : entryMode, content });
+    }
+    const source = payload.source ?? {};
+    const card = {
+      id,
+      name,
+      description: clampString(payload.description).trim(),
+      tags: toStringArray(payload.tags),
+      avatar: '',
+      enabled: true,
+      draft: true,
+      options: { examples: 'once', opening: 'context' },
+      createdAt: now,
+      updatedAt: now,
+      source: { type: clampString(source.kind) || 'text', origin: clampString(source.name) },
+      extraction: { mode, inferred: mode === 'augment' ? toStringArray(payload.inferred) : [], at: now },
+      sections,
+      lore,
+    };
+    this.writeCard(this.draftsDir, card);
+    this.writeSource(id, clampString(source.raw));
+    return { draftId: id, path: join(this.draftsDir, `${id}.md`), warnings, missing };
+  }
+
+  /**
+   * Promote one draft into a real card.
+   * @param {string} draftId draft file stem.
+   * @returns {Record<string, any>} the promoted card.
+   */
+  promoteDraft(draftId) {
+    if (!this.hasDraft(draftId)) throw new Error(`草稿不存在: ${draftId}`);
+    const card = this.readCard(this.draftsDir, draftId);
+    if (this.hasPersona(draftId)) throw new Error(`同名卡片已存在: ${draftId}`);
+    card.draft = false;
+    card.updatedAt = new Date().toISOString();
+    this.writeCard(this.personasDir, card);
+    try { unlinkSync(join(this.draftsDir, `${draftId}.md`)); } catch { /* already gone */ }
+    return card;
+  }
+
+  /** @param {string} draftId */
+  deleteDraft(draftId) {
+    try { unlinkSync(join(this.draftsDir, `${draftId}.md`)); } catch { /* already gone */ }
+    try { unlinkSync(join(this.sourcesDir, `${draftId}.raw`)); } catch { /* no source */ }
+  }
+
+  /** Remove an override whose session no longer exists in the live registry. */
+  pruneOverrides(isLive) {
+    const overrides = this.overrides();
+    let changed = false;
+    for (const sessionId of Object.keys(overrides)) {
+      if (!isLive(sessionId)) {
+        delete overrides[sessionId];
+        changed = true;
+      }
+    }
+    if (changed) this.writeJson(this.overridesPath, overrides);
+  }
+}
+
+export { MAX_RAW_BYTES };

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Persona",
+    "description": "User-level persona cards that follow you across sessions: one global active persona, per-session overrides, and import from any format (text, markdown, JSON, character cards, images)."
+  }
+}

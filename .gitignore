@@ -1,0 +1,14 @@
+# dependencies / build output
+node_modules/
+dist/
+build/
+
+# DSH runtime state if ever created inside the workspace
+.dsh/
+.plugin-manager/
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
