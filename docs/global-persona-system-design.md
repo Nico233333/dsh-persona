@@ -713,8 +713,13 @@ persona_save_draft({
 5. **回退**：无激活人格时 `/prompt` 返回空文本，装配中 persona 段为空。
 6. **草稿链路**：`persona_save_draft` 生成草稿 → `promoteDraft` 入库 → `setGlobal` 激活 → 清除，全链路通过。
 7. **Client 注册**：`conversation.input.left`（`dsh-persona-badge`）、`shell.overlay`（`dsh-persona-drawer`）、`settings.section`（`dsh-persona`，order 25）均为 active。
+8. **继承范围**：subagent 会话 `main=false / attached=false / personaChars=0`，被正确排除。
+9. **激活生命周期**：从会话 A 设「仅本会话」后 `overrides.json` 记录；再从 A 点「设为全局」后全局切换且 A 的覆盖被清除；删除激活卡后全局自动置空、所有会话 `personaChars=0`，无报错。
+10. **接口边界**：缺 action 头 403、非法 sessionId 400、未知 action 400。
 
 未验证（需人工目视）：徽标、抽屉、设置页的实际渲染与交互（无浏览器控制能力）。
+
+部署限制：Desktop 部署下本插件模块的 HMR 重载不稳定（首次经 profile patch 触发的重载成功，后续重载未生效）。仓库最新代码与当前运行态可能相差少量微调（`persona_list` 会话级 effective、无效 JSON 返回 400、诊断 build 标记），重启一次 DSH 后生效；上列 P0 验收项均已通过。
 
 本地诊断接口（只读）：
 

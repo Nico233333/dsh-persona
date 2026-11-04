@@ -18,6 +18,8 @@ import { renderPersona } from './lib/cards.js';
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
 const MAX_BODY_BYTES = 1024 * 1024;
+/** Build marker: re-evaluated on every module import, so a reload is observable. */
+const BUILD_AT = new Date().toISOString();
 /** Prompt section placement: right after the deployment persona prefix (order 0), before policies. */
 const PERSONA_SECTION_ORDER = 1;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -257,7 +259,12 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 403, { ok: false, error: 'missing-action-header' });
         return;
       }
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req).catch((error) => {
+        const message = String(error?.message ?? error);
+        sendJson(res, message === 'request body too large' ? 413 : 400, { ok: false, error: 'invalid-body', message });
+        return null;
+      });
+      if (body === null) return;
       const result = applyAction(deps, body);
       sendJson(res, result.ok === true ? 200 : 400, result);
       return;
@@ -287,7 +294,7 @@ async function handleRequest(deps, req, res) {
         }
         items.push(item);
       }
-      sendJson(res, 200, { ok: true, store: deps.store.root, agents: items });
+      sendJson(res, 200, { ok: true, build: BUILD_AT, store: deps.store.root, agents: items });
       return;
     }
     sendJson(res, 404, { ok: false, error: 'not-found' });
