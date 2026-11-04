@@ -273,6 +273,7 @@ async function handleRequest(deps, req, res) {
       const agents = deps.ctx.get('agents')?.list?.() ?? [];
       const items = [];
       for (const agent of agents) {
+        if (items.length >= 12) break;
         const item = {
           id: String(agent.id),
           attached: deps.isAttached?.(agent.id) === true,
@@ -422,11 +423,23 @@ export function apply(ctx) {
     const server = webCtx.get('webServer');
     if (server === undefined || server === null || typeof server.register !== 'function') return;
     webCtx.effect(
-      () => server.register({
-        kind: 'prefix',
-        path: ROUTE_PREFIX,
-        handler: (req, res) => { void handleRequest({ ctx, store, logger, isAttached: (id) => agentDisposers.has(id) }, req, res); },
-      }),
+      () => {
+        try {
+          return server.register({
+            kind: 'prefix',
+            path: ROUTE_PREFIX,
+            handler: (req, res) => {
+              handleRequest({ ctx, store, logger, isAttached: (id) => agentDisposers.has(id) }, req, res).catch((error) => {
+                logger.warn?.(`dsh-persona: request handling failed: ${String(error?.message ?? error)}`);
+                try { res.destroy(); } catch { /* response already closed */ }
+              });
+            },
+          });
+        } catch (error) {
+          logger.warn?.(`dsh-persona: could not register the persona route: ${String(error?.message ?? error)}`);
+          return () => {};
+        }
+      },
       'dsh-persona: persona route',
     );
   });
@@ -436,7 +449,16 @@ export function apply(ctx) {
     const tools = toolCtx.get('tools');
     if (tools === undefined || tools === null || typeof tools.register !== 'function') return;
     const disposers = [];
-    disposers.push(tools.register({
+    /** Register one tool without letting a duplicate/registry error fail plugin activation. */
+    const safeRegister = (definition) => {
+      try {
+        return tools.register(definition);
+      } catch (error) {
+        logger.warn?.(`dsh-persona: could not register tool ${String(definition?.name)}: ${String(error?.message ?? error)}`);
+        return () => {};
+      }
+    };
+    disposers.push(safeRegister({
       name: 'persona_list',
       description: 'List available persona cards and show which persona is effective for the current session. '
         + 'Read-only: activating or switching a persona is a user action performed in the persona panel, never here.',
@@ -479,7 +501,7 @@ export function apply(ctx) {
         };
       },
     }));
-    disposers.push(tools.register({
+    disposers.push(safeRegister({
       name: 'persona_get',
       description: 'Read one persona card in full, including the exact prompt text that would be injected for it. '
         + 'Use it to answer questions about a card or to build a variant; it cannot activate anything.',
@@ -518,7 +540,7 @@ export function apply(ctx) {
         };
       },
     }));
-    disposers.push(tools.register({
+    disposers.push(safeRegister({
       name: 'persona_save_draft',
       description: 'Turn a persona the user supplied in ANY format into a canonical persona draft. '
         + 'Call this when the user pastes persona text or attaches a card/JSON/image file and asks to keep it as a persona. '

@@ -44,3 +44,16 @@ test-smoke.mjs      格式与存储的本地冒烟测试（node test-smoke.mjs�
 - `GET /api/dsh/persona/diagnostics`
 
 卡格式见 [设计文档](../../docs/global-persona-system-design.md)。
+
+## 故障排查
+
+- **启动闪退**：先校验 profile 的 `cordis.patch.yml` 是否合法 YAML：
+
+  ```powershell
+  cd C:\Users\nico\.dsh\profiles\desktop
+  node -e "require('js-yaml').load(require('fs').readFileSync('cordis.patch.yml','utf8')); console.log('OK')"
+  ```
+
+  不要手改该文件；启用/停用插件一律用 `plugin_manager`。
+- **临时停用插件**：`plugin_manager` → `set_bundle`，target `dsh-persona`，enabled `false`。
+- **彻底重置人格数据**：先停用插件，再删除 `~/.dsh-persona/`。

@@ -3,7 +3,7 @@
 > 版本：v0.4（草案，P0 已实现）
 > 日期：2026-11-04
 > 依据：五轮 QA 决策（见附录 A）
-> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"（见附录 C）；v0.4 确认 preset 不覆盖并记录 P0 实现验证（见附录 D）
+> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"（见附录 C）；v0.4 确认 preset 不覆盖并记录 P0 实现验证（见附录 D）；v0.4.1 记录启动期闪退事故与插件加固
 > 状态：P0 已安装并验证，待用户验收
 
 ---
@@ -719,10 +719,18 @@ persona_save_draft({
 
 未验证（需人工目视）：徽标、抽屉、设置页的实际渲染与交互（无浏览器控制能力）。
 
-部署限制：Desktop 部署下本插件模块的 HMR 重载不稳定（首次经 profile patch 触发的重载成功，后续重载未生效）。仓库最新代码与当前运行态可能相差少量微调（`persona_list` 会话级 effective、无效 JSON 返回 400、诊断 build 标记），重启一次 DSH 后生效；上列 P0 验收项均已通过。
+部署与事故：Desktop 部署下本插件模块的 HMR 重载不稳定，**不要通过手改 profile 文件来强制重载**。2026-11-04 23:44 的两次启动闪退是开发期手改 profile `cordis.patch.yml` 造成的非法 YAML（见下方事故记录），与插件运行时代码无关；修复后已用 `plugin_manager set_bundle` 重新启用，当前运行版本即仓库最新代码（可用诊断接口的 `build` 标记核对）。
 
 本地诊断接口（只读）：
 
 - `GET /api/dsh/persona/state?sessionId=` — 卡片、草稿、全局/会话激活状态
 - `GET /api/dsh/persona/prompt?sessionId=` — 当前会渲染出的 `<persona>` 文本
 - `GET /api/dsh/persona/diagnostics` — 每个 live 会话的 main / attached / 装配段落与 persona 字符数
+
+### 事故记录：启动期闪退（2026-11-04 23:44）
+
+- 现象：DSH Desktop 启动即退出，连续两次（23:44:55 / 23:45:00）。
+- 日志证据：`%APPDATA%\@deepseek-ai\dsh-desktop\logs\crash-*-host.log` 显示 `DesktopHostFatalError: dsh: failed to parse overlay ...\profiles\desktop\cordis.patch.yml: YAMLException: end of the stream or a document separator is expected (5:1)`，`phase: startup`。该阶段插件尚未被加载，因此不是插件运行时代码导致。
+- 根因：开发期为触发插件 HMR 重载，用 PowerShell 反复改写 profile 的 `cordis.patch.yml`；该文件在下次启动时成为非法 YAML，而 DSH Desktop 把 patch 解析失败视为致命错误。
+- 恢复：把 patch 修复为合法 YAML 后，仅通过 `plugin_manager` 的 `set_bundle` 重新启用插件；profile bundles 现为 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`、`dsh-persona`。
+- 加固（v0.4.1）：路由注册与工具注册加兜底、请求处理 Promise 显式捕获、diagnostics 最多遍历 12 个会话；后续禁止手改 profile 的 patch/package.json 来触发重载，插件生命周期操作一律走 `plugin_manager`。
