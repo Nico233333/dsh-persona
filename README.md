@@ -69,15 +69,16 @@ plugin_manager install_bundle
 
 `<commit>` 用仓库里的 40 位提交 SHA（固定版本，避免拉到未发布的改动）。
 
-### 方式三：插件市场索引
+### 方式三：DSH 插件市场（发现）
 
-本仓库自带格式 1 的插件索引，可把下面的地址加进 DSH 的「插件市场 → 索引」：
+DSH 不内置任何索引源；先启用「实验性插件」里的 **自定义插件索引**，再到 **发现 → 添加索引源** 填：
 
 ```text
 https://raw.githubusercontent.com/Nico233333/dsh-persona/main/market/index.json
 ```
 
-> 索引格式与校验器来自 DSH 的 `@deepseek-ai/dsh-plugin-market-index`；条目只做展示与固定版本安装，不执行仓库里的任何脚本。
+索引只做展示与固定版本安装：条目指向本仓库 `b1a4e58` 的 `plugins/dsh-persona`，
+不含任何构建脚本；安装前的确认框会显示 Git 仓库、提交与目录。
 
 ## 快速开始
 
