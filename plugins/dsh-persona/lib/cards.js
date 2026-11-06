@@ -353,7 +353,24 @@ function escapeAttribute(value) {
 
 /** Neutralize card text that could try to close the persona wrapper early. */
 function escapeText(text) {
-  return String(text ?? '').replace(/<\/?persona/gi, (match) => match.replace('<', '&lt;'));
+  return neutralizeTemplate(String(text ?? '').replace(/<\/?persona/gi, (match) => match.replace('<', '&lt;')));
+}
+
+/**
+ * DSH expands `{{name}}` tokens in system-prompt sections and throws on
+ * unknown variables. Persona cards are data, not templates: known SillyTavern
+ * placeholders become plain words, everything else is bracketed so it can
+ * never reach the prompt engine as a variable.
+ * @param {string} text
+ * @returns {string}
+ */
+export function neutralizeTemplate(text) {
+  const known = { user: '用户', char: '角色', persona: '角色', name: '角色', bot: '角色' };
+  return String(text ?? '').replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (whole, name) => {
+    const key = String(name).trim().toLowerCase();
+    if (known[key] !== undefined) return known[key];
+    return `〔${String(name).trim()}〕`;
+  });
 }
 
 /**

@@ -339,6 +339,16 @@ source:
   }
   check('image without metadata gives split guidance', imageOnlyRejected === true);
 
+  // Persona text is data: SillyTavern placeholders must never reach the DSH
+  // system-prompt template engine, which throws on unknown {{variables}}.
+  const templated = store.createCard({
+    name: '模板占位符测试',
+    sections: { identity: '你好，{{user}}。我是{{char}}。未知：{{custom_var}}。' },
+    lore: [{ title: '设定', keys: [], mode: 'always', content: '{{user}} 的伙伴。' }],
+  });
+  const renderedTemplate = renderPersona(templated, { maxChars: 60000, includeExamples: false, includeOpening: false });
+  check('template placeholders neutralized', !renderedTemplate.includes('{{') && renderedTemplate.includes('用户') && renderedTemplate.includes('角色'));
+
   // Group/world cards: real content lives in character_book, so detection and
   // the AI split path must work from the recorded entries, not from description.
   const groupCard = {
