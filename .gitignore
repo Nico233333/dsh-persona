@@ -8,10 +8,11 @@ build/
 .plugin-manager/
 *.log
 
+# local scratch
+*.bak
+*.tmp
+
 # OS junk
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# personal persona source material (local only)
-祀_人格原文提取.txt

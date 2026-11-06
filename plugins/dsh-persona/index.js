@@ -514,6 +514,41 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
  * @param {{ subject?: string, work?: string, needsSupplement?: boolean, searchQueries?: string[] }} hints
  * @returns {Promise<{ ok: boolean, added?: string[], loreAdded?: number, sources?: string[], reason?: string }>}
  */
+/**
+ * Ask the default model which work a card's character comes from. Used when a
+ * card has no recorded `source.work` but the user asks for web enrichment.
+ * @param {any} ctx host context.
+ * @param {Record<string, any>} card
+ * @returns {Promise<{ ok: boolean, work?: string, message?: string }>}
+ */
+export async function aiDetectWork(ctx, card) {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型' };
+  }
+  const system = [
+    '你是作品识别器。根据角色卡内容判断该角色出自哪部作品（动漫、游戏、小说、影视等）。',
+    '只输出 JSON：{"work":"作品中文名","confidence":0到1的小数}。',
+    '若无法确定，或角色明显是原创、自设角色，work 输出空字符串、confidence 输出 0。',
+  ].join('\n');
+  const identity = typeof card.sections?.identity === 'string' ? card.sections.identity.slice(0, 800) : '';
+  const prompt = `角色名：${card.name}\n一句话：${card.description ?? ''}\n身份：${identity}\n\n只输出 JSON。`;
+  try {
+    const reply = await runLlmText(llm, selection, system, prompt, 200);
+    const parsed = parseJsonLoose(reply);
+    const work = typeof parsed?.work === 'string' ? parsed.work.trim().slice(0, 120) : '';
+    const confidence = Number(parsed?.confidence);
+    if (work.length === 0 || !Number.isFinite(confidence) || confidence < 0.6) {
+      return { ok: false, message: '没能从卡里的内容认出所属作品' };
+    }
+    return { ok: true, work };
+  } catch (error) {
+    return { ok: false, message: `作品识别失败：${String(error?.message ?? error)}` };
+  }
+}
+
 export async function aiEnrichCard(ctx, store, card, hints) {
   const web = ctx.get('web');
   const llm = ctx.get('llm');
@@ -978,10 +1013,32 @@ async function applyAction(deps, body) {
     }
     case 'enrichCard': {
       if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
-      const card = store.getCard(cardId);
-      const work = typeof card.source?.work === 'string' ? card.source.work : '';
+      let card = store.getCard(cardId);
+      const requested = typeof body.work === 'string' ? body.work.trim().slice(0, 120) : '';
+      if (requested.length > 0 && card.source?.work !== requested) {
+        store.updateCard(cardId, { source: { work: requested } });
+        card = store.getCard(cardId);
+      }
+      let work = typeof card.source?.work === 'string' ? card.source.work : '';
+      let detectNote = '';
       if (work.length === 0) {
-        return { ok: false, error: 'no-work', message: '这张卡没有记录所属作品，无法联网检索；可以重新导入让它识别作品，或手动补 source.work' };
+        // No recorded work (e.g. a card split out of an illustration): ask the
+        // default model once, remember the answer, then enrich normally.
+        const detected = await aiDetectWork(deps.ctx, card);
+        if (detected.ok === true && typeof detected.work === 'string') {
+          store.updateCard(cardId, { source: { work: detected.work } });
+          card = store.getCard(cardId);
+          work = detected.work;
+        } else {
+          detectNote = typeof detected.message === 'string' ? detected.message : '';
+        }
+      }
+      if (work.length === 0) {
+        return {
+          ok: false,
+          error: 'no-work',
+          message: `${detectNote.length > 0 ? `${detectNote}。` : '这张卡没有记录所属作品，自动识别也没认出来。'}告诉我它出自哪部作品，我就用它来补全。`,
+        };
       }
       const enrichment = await aiEnrichCard(deps.ctx, store, card, {
         subject: card.name,
@@ -994,10 +1051,21 @@ async function applyAction(deps, body) {
       break;
     }
     case 'saveCard': {
-      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      if (cardId === undefined) return { ok: false, error: 'card-id-required' };
+      const isDraft = !store.hasPersona(cardId) && store.hasDraft(cardId);
+      if (!store.hasPersona(cardId) && !isDraft) return { ok: false, error: 'card-not-found' };
       const normalized = normalizeCardInput(body.card);
       if (normalized.ok !== true) return normalized;
-      store.updateCard(cardId, normalized.card);
+      if (isDraft) store.updateDraft(cardId, normalized.card);
+      else store.updateCard(cardId, normalized.card);
+      break;
+    }
+    case 'restoreVersion': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      const at = typeof body.at === 'string' ? body.at : '';
+      if (at.length === 0) return { ok: false, error: 'version-required', message: '缺少版本号' };
+      store.restoreHistory(cardId, at);
+      resultExtra = { restored: true };
       break;
     }
     case 'createCard': {
@@ -1015,14 +1083,47 @@ async function applyAction(deps, body) {
     case 'importCards': {
       const items = Array.isArray(body.items) ? body.items : [];
       if (items.length === 0) return { ok: false, error: 'empty-import', message: '没有可导入的文件' };
+      const mode = ['copy', 'skip', 'overwrite'].includes(body.onConflict) ? body.onConflict : 'copy';
       const imported = [];
+      const skipped = [];
       const failures = [];
       for (const item of items.slice(0, 20)) {
         try {
           const result = store.importText({ text: item?.text, filename: item?.filename });
+          const card = result.card;
+          const importedName = card.name;
+          if (mode !== 'copy') {
+            const existing = store.listCards().find((other) => other.id !== card.id && other.name === importedName);
+            if (existing !== undefined) {
+              if (mode === 'skip') {
+                store.deleteCard(card.id);
+                skipped.push({ filename: String(item?.filename ?? ''), name: importedName });
+                continue;
+              }
+              store.updateCard(existing.id, {
+                name: card.name,
+                description: card.description,
+                avatar: card.avatar,
+                tags: card.tags,
+                sections: card.sections,
+                lore: card.lore,
+                sources: card.sources,
+                source: card.source,
+              });
+              store.deleteCard(card.id);
+              imported.push({
+                id: existing.id,
+                name: existing.name,
+                format: result.format,
+                filename: String(item?.filename ?? ''),
+                replaced: true,
+              });
+              continue;
+            }
+          }
           imported.push({
-            id: result.card.id,
-            name: result.card.name,
+            id: card.id,
+            name: card.name,
             format: result.format,
             filename: String(item?.filename ?? ''),
           });
@@ -1034,10 +1135,10 @@ async function applyAction(deps, body) {
         return {
           ok: false,
           error: 'import-failed',
-          message: failures.map((failure) => `${failure.filename}: ${failure.message}`).join('; '),
+          message: failures.map((failure) => `${failure.filename}: ${failure.message}`).join('; ') || '全部被跳过（同名卡已存在）',
         };
       }
-      resultExtra = { imported, failures };
+      resultExtra = { imported, failures, skipped };
       break;
     }
     case 'saveConfig': {
@@ -1066,6 +1167,7 @@ function publicCard(card) {
     description: card.description ?? '',
     tags: Array.isArray(card.tags) ? card.tags : [],
     avatar: card.avatar ?? '',
+    draft: card.draft === true,
     sources: Array.isArray(card.sources) ? card.sources : [],
     options: card.options ?? { examples: 'once', opening: 'context' },
     source: card.source ?? null,
@@ -1224,7 +1326,7 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
         return;
       }
-      const card = deps.store.getCard(id);
+      const card = deps.store.getCard(id) ?? deps.store.getDraft(id);
       if (card === null) {
         sendJson(res, 404, { ok: false, error: 'card-not-found' });
         return;
@@ -1241,6 +1343,45 @@ async function handleRequest(deps, req, res) {
         truncated: text.includes('已截断'),
         prompt: text,
       });
+      return;
+    }
+    if (rest === '/history' || rest === '/history/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      const at = url.searchParams.get('at');
+      if (typeof at === 'string' && at.length > 0) {
+        try {
+          sendJson(res, 200, { ok: true, at, text: deps.store.readHistory(id, at) });
+        } catch {
+          sendJson(res, 404, { ok: false, error: 'version-not-found' });
+        }
+        return;
+      }
+      sendJson(res, 200, { ok: true, versions: deps.store.listHistory(id) });
+      return;
+    }
+    if (rest === '/search' || rest === '/search/') {
+      const query = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+      if (query.length === 0) {
+        sendJson(res, 200, { ok: true, ids: [] });
+        return;
+      }
+      const ids = [];
+      for (const card of deps.store.listCards()) {
+        if (card.broken === true) continue;
+        const hay = [
+          card.name,
+          card.description,
+          (card.tags ?? []).join(' '),
+          ...Object.values(card.sections ?? {}),
+          ...(card.lore ?? []).flatMap((entry) => [entry.title, entry.content, (entry.keys ?? []).join(' ')]),
+        ].filter((value) => typeof value === 'string').join('\n').toLowerCase();
+        if (hay.includes(query)) ids.push(card.id);
+      }
+      sendJson(res, 200, { ok: true, ids });
       return;
     }
     if (rest === '/preview' || rest === '/preview/') {

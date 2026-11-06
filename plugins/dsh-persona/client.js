@@ -61,11 +61,21 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(subscribe, getSnapshot);
     }
 
-    function toast(message) {
-      patch({ toast: { message, at: Date.now() } });
+    /**
+     * Show a transient line in the page header.
+     * @param {string} message
+     * @param {'success'|'error'|'info'} [kind]
+     */
+    function toast(message, kind = 'success') {
+      patch({ toast: { message, at: Date.now(), kind } });
       setTimeout(() => {
         if (snapshot.toast?.message === message) patch({ toast: null });
-      }, 3000);
+      }, kind === 'error' ? 6000 : 3000);
+    }
+
+    /** Failure toast: same line, red and with a longer dwell. */
+    function toastError(message) {
+      toast(message, 'error');
     }
 
     /** Open the compact mount/unmount panel anchored above the composer. */
@@ -118,7 +128,7 @@ window.__ModuleLoader__.load({
           body: JSON.stringify({ action, ...(extra ?? {}) }),
         });
         const data = await response.json();
-        if (!response.ok || data?.ok !== true) throw new Error(data?.error ?? `HTTP ${response.status}`);
+        if (!response.ok || data?.ok !== true) throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
         patch({ data, busy: null, error: null });
         return data;
       } catch (error) {
@@ -132,17 +142,22 @@ window.__ModuleLoader__.load({
      * JSON, Markdown and plain text. With `login: true` the imported card is
      * mounted immediately.
      * @param {File[]} files
-     * @param {{ login?: boolean }} [options]
+     * @param {{ login?: boolean, signal?: AbortSignal,
+     *   onProgress?: (done: number, total: number, name: string) => void }} [options]
      * @returns {Promise<Array<Record<string, any>>>} imported summaries.
      */
     async function uploadCardFiles(files, options) {
       const results = [];
-      for (const file of files) {
+      for (let index = 0; index < files.length; index += 1) {
+        if (options?.signal?.aborted === true) throw new Error('已取消导入');
+        const file = files[index];
+        options?.onProgress?.(index, files.length, file.name);
         const query = `filename=${encodeURIComponent(file.name)}${options?.login === true ? '&login=1' : ''}`;
         const response = await fetch(`${API}/import-file?${query}`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { [ACTION_HEADER]: '1', 'content-type': 'application/octet-stream' },
+          signal: options?.signal,
           body: file,
         });
         const data = await response.json();
@@ -159,7 +174,7 @@ window.__ModuleLoader__.load({
         } else if (Array.isArray(data.importedMany)) {
           results.push(...data.importedMany);
         } else {
-          if (typeof data.aiWarning === 'string') toast(`AI 整理失败，已普通导入：${data.aiWarning}`);
+          if (typeof data.aiWarning === 'string') toastError(`AI 整理失败，已普通导入：${data.aiWarning}`);
           const imported = data.imported ?? null;
           results.push(imported === null ? null : { ...imported, enrichment: data.enrichment ?? null });
           if (data.enrichment?.ok === true) {
@@ -292,16 +307,17 @@ window.__ModuleLoader__.load({
     }
 
     function toastLine(state) {
-      return state.toast
-        ? h('span', { style: { font, fontSize: 12, color: COLORS.success } }, state.toast.message)
-        : null;
+      if (state.toast === null || state.toast === undefined) return null;
+      const kind = state.toast.kind ?? 'success';
+      const color = kind === 'error' ? COLORS.danger : kind === 'info' ? COLORS.muted : COLORS.success;
+      return h('span', { style: { font, fontSize: 12, color } }, state.toast.message);
     }
 
     /** Trigger a same-origin card download through the Host export route. */
     function downloadCard(card) {
       const link = document.createElement('a');
       link.href = `${API}/export?id=${encodeURIComponent(card.id)}`;
-      link.download = `${card.id}.md`;
+      link.download = `${String(card.name ?? card.id).replace(/[\\/:*?"<>|]/g, '_')}.md`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -512,7 +528,7 @@ window.__ModuleLoader__.load({
       h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
         h('input', {
           value: name,
-          placeholder: '输入人格名，回车挂载',
+          placeholder: '输入人格名回车挂载；贴长文会新建并挂载',
           onChange: (event) => { setName(event.target.value); setError(null); },
           onKeyDown: (event) => { if (event.key === 'Enter') mountByName(); },
           style: { ...inputStyle(), fontSize: 12 },
@@ -558,6 +574,31 @@ window.__ModuleLoader__.load({
       } catch (error) {
         patch({ busy: null });
         return String(error?.message ?? error);
+      }
+    }
+
+    /**
+     * Run web enrichment for one card. Returns the raw action payload so the
+     * editor can tell "no work recorded" (ask the user) from a real failure.
+     * @param {string} cardId
+     * @param {string} [work] explicit work title, persisted before enriching.
+     */
+    async function enrichCardAction(cardId, work, signal) {
+      patch({ busy: 'enrichCard', error: null });
+      try {
+        const response = await fetch(`${API}/action`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', [ACTION_HEADER]: '1' },
+          signal,
+          body: JSON.stringify({ action: 'enrichCard', cardId, ...(typeof work === 'string' && work.length > 0 ? { work } : {}) }),
+        });
+        const data = await response.json();
+        patch({ busy: null, error: null });
+        return data;
+      } catch (error) {
+        patch({ busy: null, error: String(error?.message ?? error) });
+        return { ok: false, error: 'network', message: String(error?.message ?? error) };
       }
     }
 
@@ -738,6 +779,12 @@ window.__ModuleLoader__.load({
       const [tagFilter, setTagFilter] = React.useState(null);
       const [sortBy, setSortBy] = React.useState('updated');
       const [configDraft, setConfigDraft] = React.useState(null);
+      const [restoreMode, setRestoreMode] = React.useState('copy');
+      const [progress, setProgress] = React.useState(null);
+      const importAbort = React.useRef(null);
+      const [bodyIds, setBodyIds] = React.useState(null);
+      const [showAllTags, setShowAllTags] = React.useState(false);
+      const searchSeq = React.useRef(0);
       const [selectedCards, setSelectedCards] = React.useState([]);
       const fileInputRef = React.useRef(null);
       const backupInputRef = React.useRef(null);
@@ -754,6 +801,27 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, []);
 
+      // Full-text search (name/description/tags/正文/lore) runs on the Host;
+      // the local filter stays as the immediate first paint.
+      React.useEffect(() => {
+        const needle = query.trim();
+        if (needle.length === 0) {
+          setBodyIds(null);
+          return undefined;
+        }
+        const seq = searchSeq.current + 1;
+        searchSeq.current = seq;
+        const timer = setTimeout(() => {
+          void fetch(`${API}/search?q=${encodeURIComponent(needle)}`, { cache: 'no-store', credentials: 'same-origin' })
+            .then(async (response) => {
+              const data = await response.json();
+              if (seq === searchSeq.current && data?.ok === true) setBodyIds(new Set(data.ids ?? []));
+            })
+            .catch(() => { /* local filter still applies */ });
+        }, 200);
+        return () => clearTimeout(timer);
+      }, [query]);
+
       const data = state.data;
       const busy = state.busy !== null;
       const login = data?.login ?? null;
@@ -766,6 +834,7 @@ window.__ModuleLoader__.load({
           if (tagFilter !== null && !(card.tags ?? []).includes(tagFilter)) return false;
           const needle = query.trim().toLowerCase();
           if (needle.length === 0) return true;
+          if (bodyIds !== null) return bodyIds.has(card.id);
           const hay = `${card.name} ${card.description ?? ''} ${(card.tags ?? []).join(' ')}`.toLowerCase();
           return hay.includes(needle);
         })
@@ -789,7 +858,7 @@ window.__ModuleLoader__.load({
       };
       const combineSelectedCards = async () => {
         if (selectedCards.length < 2) {
-          toast('至少选两张卡才能组合');
+          toastError('至少选两张卡才能组合');
           return;
         }
         const result = await act('combineCards', { cardIds: selectedCards });
@@ -847,8 +916,14 @@ window.__ModuleLoader__.load({
 
       const importFileList = async (files) => {
         if (!Array.isArray(files) || files.length === 0) return;
+        const controller = new AbortController();
+        importAbort.current = controller;
+        setProgress({ label: files[0]?.name ?? '', done: 0, total: files.length });
         try {
-          const results = await uploadCardFiles(files);
+          const results = await uploadCardFiles(files, {
+            signal: controller.signal,
+            onProgress: (done, total, name) => setProgress({ label: name, done, total }),
+          });
           const splits = results.filter((item) => item?.aiSplit === true);
           if (splits.length > 0) {
             const total = splits.reduce((sum, item) => sum + (item.count ?? 0), 0);
@@ -863,7 +938,11 @@ window.__ModuleLoader__.load({
             : `已导入 ${results.length} 个文件`);
           setTab('cards');
         } catch (error) {
-          toast(`导入失败：${String(error?.message ?? error)}`);
+          if (controller.signal.aborted) toast('已取消导入', 'info');
+          else toastError(`导入失败：${String(error?.message ?? error)}`);
+        } finally {
+          importAbort.current = null;
+          setProgress(null);
         }
       };
 
@@ -900,26 +979,37 @@ window.__ModuleLoader__.load({
               .map((card) => ({ filename: String(card.filename ?? 'backup.md'), text: card.text }))
             : [];
           if (items.length === 0) {
-            toast('备份里没有可导入的卡片');
+            toastError('备份里没有可导入的卡片');
             return;
           }
-          const result = await act('importCards', { items });
+          const result = await act('importCards', { items, onConflict: restoreMode });
           if (result !== null) {
-            toast(`已从备份导入 ${Array.isArray(result.imported) ? result.imported.length : 0} 张`);
+            const replaced = Array.isArray(result.imported) ? result.imported.filter((item) => item.replaced === true).length : 0;
+            const skipped = Array.isArray(result.skipped) ? result.skipped.length : 0;
+            toast(`已从备份导入 ${Array.isArray(result.imported) ? result.imported.length : 0} 张`
+              + `${replaced > 0 ? `（覆盖 ${replaced}）` : ''}${skipped > 0 ? `（跳过 ${skipped}）` : ''}`);
             setTab('cards');
+          } else {
+            toastError(getSnapshot().error ?? '恢复失败');
           }
         } catch (error) {
-          toast(`备份解析失败：${String(error?.message ?? error)}`);
+          toastError(`备份解析失败：${String(error?.message ?? error)}`);
         }
       };
 
-      const configValue = configDraft ?? data?.config ?? { maxRenderedChars: 12000, inheritToSubagents: false, audit: true, enrichFromWeb: true };
+      const CONFIG_DEFAULTS = { maxRenderedChars: 12000, inheritToSubagents: false, audit: true, enrichFromWeb: true };
+      const configValue = configDraft ?? data?.config ?? CONFIG_DEFAULTS;
+      const savedConfig = data?.config ?? CONFIG_DEFAULTS;
+      const configDirty = ['maxRenderedChars', 'inheritToSubagents', 'audit', 'enrichFromWeb']
+        .some((key) => String(configValue[key]) !== String(savedConfig[key]));
 
       const saveConfig = () => {
         void act('saveConfig', {
           config: {
             maxRenderedChars: Number(configValue.maxRenderedChars) || 12000,
             inheritToSubagents: configValue.inheritToSubagents === true,
+            audit: configValue.audit !== false,
+            enrichFromWeb: configValue.enrichFromWeb !== false,
           },
         }).then((result) => {
           if (result !== null) {
@@ -972,12 +1062,19 @@ window.__ModuleLoader__.load({
           onClick: () => setTagFilter(null),
           style: { ...buttonStyle(tagFilter === null ? 'primary' : 'ghost'), fontSize: 11, padding: '1px 8px' },
         }, '全部'),
-        tagList.map((tag) => h('button', {
+        (showAllTags ? tagList : tagList.slice(0, 10)).map((tag) => h('button', {
           key: tag,
           type: 'button',
           onClick: () => setTagFilter(tagFilter === tag ? null : tag),
           style: { ...buttonStyle(tagFilter === tag ? 'primary' : 'ghost'), fontSize: 11, padding: '1px 8px' },
-        }, tag)));
+        }, tag)),
+        tagList.length > 10
+          ? h('button', {
+            type: 'button',
+            onClick: () => setShowAllTags(!showAllTags),
+            style: { ...buttonStyle('ghost'), fontSize: 11, padding: '1px 8px' },
+          }, showAllTags ? '收起' : `更多 +${tagList.length - 10}`)
+          : null);
 
       return h('div', { style: pageStyle },
         h('div', { style: containerStyle },
@@ -998,6 +1095,30 @@ window.__ModuleLoader__.load({
           tabButton('settings', '设置')),
 
           state.error !== null ? errorBox(`读取失败：${state.error}`) : null,
+
+          progress !== null
+            ? h('div', {
+              style: {
+                display: 'flex',
+                gap: 10,
+                alignItems: 'center',
+                padding: '8px 12px',
+                border: `1px solid ${COLORS.border}`,
+                borderRadius: 8,
+                background: COLORS.layer2,
+                font,
+                fontSize: 12,
+              },
+            },
+            h('span', { style: { color: COLORS.muted } },
+              `正在导入 ${Math.min(progress.done + 1, progress.total)}/${progress.total}：${progress.label}`),
+            h('div', { style: { flex: '1 1 auto' } }),
+            h('button', {
+              type: 'button',
+              style: buttonStyle('ghost'),
+              onClick: () => importAbort.current?.abort(),
+            }, '取消'))
+            : null,
 
           tab === 'login'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
@@ -1085,6 +1206,11 @@ window.__ModuleLoader__.load({
                       selected: selectedCards.includes(card.id),
                       onToggleSelect: toggleCardSelection,
                       onEdit: (id) => setEditing(id),
+                      onMount: (item) => {
+                        void act('login', { cardId: item.id }).then((result) => {
+                          if (result !== null) toast(`已挂载：${result.login?.name ?? item.name}`);
+                        });
+                      },
                       onExport: (item) => downloadCard(item),
                       onDelete: (item) => removeCard(item),
                     })))))
@@ -1097,7 +1223,7 @@ window.__ModuleLoader__.load({
               : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                 h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
                   h('button', { type: 'button', disabled: busy, style: buttonStyle('ghost'), onClick: () => { void promoteAllDrafts(); } }, '全部保存为卡')),
-                drafts.map((draft) => draftRow(draft, busy, (draftId) => {
+                drafts.map((draft) => draftRow(draft, busy, (draftId) => setEditing(draftId), (draftId) => {
                   void act('loginDraft', { cardId: draftId }).then((result) => {
                     if (result !== null) toast('已保存并挂载');
                   });
@@ -1125,8 +1251,7 @@ window.__ModuleLoader__.load({
                     style: { ...inputStyle(), width: 140 },
                   }),
                   h('span', { style: { font, fontSize: 12, color: COLORS.faint } }, '字符'),
-                  h('div', { style: { flex: '1 1 auto' } }),
-                  h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: saveConfig }, '保存设置'))),
+                  h('div', { style: { flex: '1 1 auto' } }))),
               h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
                 h('input', {
                   type: 'checkbox',
@@ -1141,13 +1266,48 @@ window.__ModuleLoader__.load({
                   onChange: (event) => setConfigDraft({ ...configValue, enrichFromWeb: event.target.checked }),
                 }),
                 '导入时联网补全设定（查 wiki / 官方资料，只补空缺并标注来源）'),
+              h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: configValue.audit !== false,
+                  onChange: (event) => setConfigDraft({ ...configValue, audit: event.target.checked }),
+                }),
+                '记录审计日志（登录、卡片、导入与配置变更写入 audit.jsonl）'),
+              h('div', {
+                style: {
+                  display: 'flex',
+                  gap: 10,
+                  alignItems: 'center',
+                  paddingTop: 12,
+                  borderTop: `1px solid ${COLORS.border}`,
+                },
+              },
+              configDirty
+                ? h('span', { style: { font, fontSize: 12, color: COLORS.warn } }, '有未保存的修改')
+                : h('span', { style: { font, fontSize: 12, color: COLORS.faint } }, '改动保存在 ~/.dsh-persona/config.json'),
+              h('div', { style: { flex: '1 1 auto' } }),
+              h('button', {
+                type: 'button',
+                disabled: busy || !configDirty,
+                style: buttonStyle('primary'),
+                onClick: saveConfig,
+              }, configDirty ? '保存设置' : '已保存')),
               h('div', { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '备份与恢复'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
-                  '导出为单个 JSON（包含全部卡片）；恢复时逐张导入为新卡，不覆盖现有卡片。'),
-                h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 } },
+                  '导出为单个 JSON（包含全部卡片）；恢复时按下面的策略处理同名卡。'),
+                h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 } },
                   h('button', { type: 'button', style: buttonStyle(), onClick: downloadBackup }, '导出备份'),
                   h('button', { type: 'button', style: buttonStyle(), onClick: () => backupInputRef.current?.click() }, '从备份恢复'),
+                  h('select', {
+                    value: restoreMode,
+                    onChange: (event) => setRestoreMode(event.target.value),
+                    style: { ...inputStyle(), width: 'auto' },
+                  },
+                  h('option', { value: 'copy' }, '同名卡：新建一份'),
+                  h('option', { value: 'skip' }, '同名卡：跳过'),
+                  h('option', { value: 'overwrite' }, '同名卡：覆盖'),
+                  ),
                   h('input', {
                     ref: backupInputRef,
                     type: 'file',
@@ -1193,7 +1353,7 @@ window.__ModuleLoader__.load({
     // Draft rows (shared by the 草稿 tab)
     // ---------------------------------------------------------------------
 
-    function draftRow(draft, busy, onLoginDraft, onDelete) {
+    function draftRow(draft, busy, onEdit, onLoginDraft, onDelete) {
       return h('div', {
         key: draft.id,
         style: {
@@ -1216,6 +1376,11 @@ window.__ModuleLoader__.load({
           ? h('div', { style: { font, fontSize: 12, color: COLORS.text, marginTop: 2 } }, draft.description)
           : null),
       h('div', { style: { display: 'flex', gap: 6, flex: '0 0 auto' } },
+        h('button', {
+          type: 'button',
+          style: buttonStyle('ghost'),
+          onClick: () => onEdit(draft.id),
+        }, '编辑'),
         h('button', {
           type: 'button',
           disabled: busy,
@@ -1287,14 +1452,96 @@ window.__ModuleLoader__.load({
         .filter((entry) => entry.title.length > 0 && entry.content.length > 0);
     }
 
+    /** Stable signature of the editable fields, used for the unsaved-changes guard. */
+    function draftSignature(draft) {
+      return JSON.stringify({
+        name: draft.name,
+        description: draft.description,
+        tags: String(draft.tags ?? ''),
+        sections: draft.sections ?? {},
+        lore: (draft.lore ?? []).map((entry) => ({
+          title: entry.title,
+          keys: entry.keys,
+          mode: entry.mode,
+          content: entry.content,
+        })),
+        options: draft.options ?? {},
+      });
+    }
+
     function CardEditor(props) {
       const { cardId, onClose } = props;
       const isNew = cardId === null;
       const [draft, setDraft] = React.useState(isNew ? blankCardDraft() : null);
+      const [baseline, setBaseline] = React.useState(isNew ? draftSignature(blankCardDraft()) : null);
+      const [isDraftCard, setIsDraftCard] = React.useState(false);
       const [preview, setPreview] = React.useState(null);
       const [simulate, setSimulate] = React.useState('');
       const [error, setError] = React.useState(null);
       const [saving, setSaving] = React.useState(false);
+      const [savingKind, setSavingKind] = React.useState(null);
+      const [workAsk, setWorkAsk] = React.useState(false);
+      const [workInput, setWorkInput] = React.useState('');
+      const [historyOpen, setHistoryOpen] = React.useState(false);
+      const [versions, setVersions] = React.useState([]);
+      const enrichAbort = React.useRef(null);
+
+      const dirty = draft !== null && baseline !== null && draftSignature(draft) !== baseline;
+
+      const requestClose = () => {
+        if (dirty && !window.confirm('有未保存的修改，确定离开吗？')) return;
+        onClose(false);
+      };
+
+      const runEnrich = (work) => {
+        setSaving(true);
+        setSavingKind('enrich');
+        setError(null);
+        const controller = new AbortController();
+        enrichAbort.current = controller;
+        void enrichCardAction(cardId, work, controller.signal).then((result) => {
+          setSaving(false);
+          setSavingKind(null);
+          enrichAbort.current = null;
+          if (controller.signal.aborted) {
+            toast('已取消补全', 'info');
+            return;
+          }
+          if (result?.ok !== true) {
+            if (result?.error === 'no-work') {
+              setWorkAsk(true);
+              return;
+            }
+            setError(String(result?.message ?? result?.error ?? '联网补全失败'));
+            return;
+          }
+          toast(`联网补全：${Array.isArray(result.enrichment?.added) ? result.enrichment.added.length : 0} 个分节、${result.enrichment?.loreAdded ?? 0} 条设定`);
+          onClose(true);
+        });
+      };
+
+      const openHistory = () => {
+        setHistoryOpen(true);
+        setVersions([]);
+        void fetch(`${API}/history?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
+          .then(async (response) => {
+            const data = await response.json();
+            if (data?.ok === true) setVersions(Array.isArray(data.versions) ? data.versions : []);
+          })
+          .catch(() => { /* history is optional */ });
+      };
+
+      const restoreVersion = (at) => {
+        if (!window.confirm('恢复到这一版？当前内容会先存进历史，可再恢复回来。')) return;
+        void act('restoreVersion', { cardId, at }).then((result) => {
+          if (result === null) {
+            setError(getSnapshot().error ?? '恢复失败');
+            return;
+          }
+          toast('已恢复到所选版本');
+          onClose(true);
+        });
+      };
 
       React.useEffect(() => {
         if (isNew) {
@@ -1310,7 +1557,7 @@ window.__ModuleLoader__.load({
           })
           .then((card) => {
             if (!alive) return;
-            setDraft({
+            const next = {
               name: card.name,
               description: card.description ?? '',
               tags: (card.tags ?? []).join('，'),
@@ -1324,7 +1571,10 @@ window.__ModuleLoader__.load({
               options: { examples: card.options?.examples ?? 'once', opening: card.options?.opening ?? 'context' },
               sources: Array.isArray(card.sources) ? card.sources : [],
               source: card.source ?? {},
-            });
+            };
+            setDraft(next);
+            setBaseline(draftSignature(next));
+            setIsDraftCard(card.draft === true);
           })
           .catch((caught) => { if (alive) setError(String(caught?.message ?? caught)); });
         return () => { alive = false; };
@@ -1372,6 +1622,7 @@ window.__ModuleLoader__.load({
 
       const save = () => {
         setSaving(true);
+        setSavingKind('save');
         setError(null);
         const payload = {
           name: draft.name,
@@ -1384,19 +1635,22 @@ window.__ModuleLoader__.load({
         const request = isNew ? act('createCard', { card: payload }) : act('saveCard', { cardId, card: payload });
         void request.then((result) => {
           setSaving(false);
+          setSavingKind(null);
           if (result === null) {
             setError(getSnapshot().error ?? '保存失败');
             return;
           }
-          toast(isNew ? '已新建人格卡' : '已保存');
+          toast(isNew ? '已新建人格卡' : isDraftCard ? '已保存草稿' : '已保存');
           onClose(true);
         });
       };
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
-          h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => onClose(false) }, '← 返回'),
-          h('span', { style: { font, fontSize: 15, fontWeight: 600 } }, isNew ? '新建人格' : `编辑「${draft.name}」`),
+          h('button', { type: 'button', style: buttonStyle('ghost'), onClick: requestClose }, '← 返回'),
+          h('span', { style: { font, fontSize: 15, fontWeight: 600 } },
+            isNew ? '新建人格' : isDraftCard ? `编辑草稿「${draft.name}」` : `编辑「${draft.name}」`),
+          dirty ? h('span', { style: { font, fontSize: 11, color: COLORS.warn } }, '● 未保存') : null,
           h('div', { style: { flex: '1 1 auto' } }),
           preview !== null
             ? h('span', {
@@ -1407,27 +1661,100 @@ window.__ModuleLoader__.load({
               },
             }, `注入约 ${preview.chars} 字符${preview.truncated ? '（会截断）' : ''} · 设定命中 ${preview.loreSelected ?? 0}/${preview.loreTotal ?? 0}`)
             : null,
-          !isNew
+          !isNew && !isDraftCard
             ? h('button', {
               type: 'button',
               disabled: saving,
               style: buttonStyle('ghost'),
-              onClick: async () => {
-                setSaving(true);
-                setError(null);
-                const result = await act('enrichCard', { cardId });
-                setSaving(false);
-                if (result === null) {
-                  setError(getSnapshot().error ?? '联网补全失败');
-                  return;
-                }
-                toast(`联网补全：${Array.isArray(result.enrichment?.added) ? result.enrichment.added.length : 0} 个分节、${result.enrichment?.loreAdded ?? 0} 条设定`);
-                onClose(true);
-              },
-            }, '联网补全')
+              onClick: openHistory,
+            }, '历史')
+            : null,
+          !isNew && !isDraftCard
+            ? h('button', {
+              type: 'button',
+              disabled: saving,
+              style: buttonStyle('ghost'),
+              onClick: () => runEnrich(null),
+            }, savingKind === 'enrich' ? '补全中…' : '联网补全')
+            : null,
+          savingKind === 'enrich'
+            ? h('button', {
+              type: 'button',
+              style: buttonStyle('ghost'),
+              onClick: () => enrichAbort.current?.abort(),
+            }, '取消')
             : null,
           h('button', { type: 'button', disabled: saving, style: buttonStyle('primary'), onClick: save },
-            saving ? '保存中…' : isNew ? '创建' : '保存')),
+            savingKind === 'save' ? '保存中…' : isNew ? '创建' : isDraftCard ? '保存草稿' : '保存')),
+
+        historyOpen && !isDraftCard
+          ? h('div', {
+            style: {
+              border: `1px solid ${COLORS.border}`,
+              borderRadius: 8,
+              padding: '10px 12px',
+              background: COLORS.layer2,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            },
+          },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h('span', { style: { font, fontSize: 12, fontWeight: 600 } }, '历史版本'),
+            h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
+              versions.length === 0 ? '还没有历史（每次保存前会留一版）' : `最近 ${versions.length} 版`),
+            h('div', { style: { flex: '1 1 auto' } }),
+            h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => setHistoryOpen(false) }, '关闭')),
+          versions.map((version) => h('div', {
+            key: version.at,
+            style: { display: 'flex', alignItems: 'center', gap: 8, font, fontSize: 12 },
+          },
+          h('span', { style: { color: COLORS.muted } },
+            `${new Date(Number(String(version.at).split('-')[0])).toLocaleString()} · ${Math.round(version.size / 100) / 10} KB`),
+          h('div', { style: { flex: '1 1 auto' } }),
+          h('button', {
+            type: 'button',
+            style: buttonStyle('ghost'),
+            onClick: () => restoreVersion(version.at),
+          }, '恢复'))))
+          : null,
+
+        workAsk
+          ? h('div', {
+            style: {
+              display: 'flex',
+              gap: 8,
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              padding: '8px 10px',
+              border: `1px solid ${COLORS.border}`,
+              borderRadius: 8,
+              background: COLORS.layer2,
+            },
+          },
+          h('span', { style: { font, fontSize: 12, color: COLORS.muted } }, '这张卡出自哪部作品？'),
+          h('input', {
+            value: workInput,
+            autoFocus: true,
+            placeholder: '例如：学园偶像大师',
+            onChange: (event) => setWorkInput(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && workInput.trim().length > 0) runEnrich(workInput.trim());
+            },
+            style: { ...inputStyle(), flex: '1 1 220px', width: 'auto' },
+          }),
+          h('button', {
+            type: 'button',
+            disabled: saving || workInput.trim().length === 0,
+            style: buttonStyle('primary'),
+            onClick: () => runEnrich(workInput.trim()),
+          }, '用这个作品补全'),
+          h('button', {
+            type: 'button',
+            style: buttonStyle('ghost'),
+            onClick: () => setWorkAsk(false),
+          }, '取消'))
+          : null,
 
         error !== null ? errorBox(error) : null,
 
@@ -1579,7 +1906,7 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsCard(props) {
-      const { card, isLogin, busy, onEdit, onExport, onDelete, selected, onToggleSelect } = props;
+      const { card, isLogin, busy, onEdit, onExport, onDelete, onMount, selected, onToggleSelect } = props;
       return h('div', {
         style: {
           border: `1px solid ${isLogin ? COLORS.borderStrong : COLORS.border}`,
@@ -1613,6 +1940,14 @@ window.__ModuleLoader__.load({
           `修改于 ${new Date(card.updatedAt).toLocaleString()}`)
         : null,
       h('div', { style: { display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' } },
+        isLogin
+          ? h('span', { style: { font, fontSize: 12, color: COLORS.success, padding: '4px 2px' } }, '当前挂载中')
+          : h('button', {
+            type: 'button',
+            disabled: busy,
+            style: buttonStyle('primary'),
+            onClick: () => onMount(card),
+          }, '挂载'),
         h('button', {
           type: 'button',
           style: buttonStyle('ghost'),

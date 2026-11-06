@@ -15,7 +15,7 @@
  * All methods are synchronous: the files are small, and the prompt section
  * needs a synchronous read on every assembly.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { parseCard, serializeCard, slugify } from './cards.js';
@@ -173,6 +173,7 @@ export class PersonaStore {
     this.avatarsDir = join(dir, 'avatars');
     this.imagesDir = join(dir, 'images');
     this.splitsDir = join(dir, 'splits');
+    this.historyDir = join(dir, 'history');
     this.statePath = join(dir, 'state.json');
     this.overridesPath = join(dir, 'overrides.json');
     this.statsPath = join(dir, 'stats.json');
@@ -318,7 +319,7 @@ export class PersonaStore {
 
   /** Create the directory skeleton; safe to call repeatedly. */
   ensureDirs() {
-    for (const dir of [this.root, this.personasDir, this.draftsDir, this.sourcesDir, this.avatarsDir, this.imagesDir, this.splitsDir]) {
+    for (const dir of [this.root, this.personasDir, this.draftsDir, this.sourcesDir, this.avatarsDir, this.imagesDir, this.splitsDir, this.historyDir]) {
       mkdirSync(dir, { recursive: true });
     }
   }
@@ -445,6 +446,12 @@ export class PersonaStore {
     return this.readCard(this.personasDir, id);
   }
 
+  /** @param {string} id @returns {Record<string, any>|null} one draft, or null when absent. */
+  getDraft(id) {
+    if (typeof id !== 'string' || id.length === 0 || !this.hasDraft(id)) return null;
+    return this.readCard(this.draftsDir, id);
+  }
+
   /** @returns {Array<Record<string, any>>} every readable persona card. */
   listCards() {
     const cards = [];
@@ -458,8 +465,7 @@ export class PersonaStore {
     return cards.sort((a, b) => String(a.name).localeCompare(String(b.name)));
   }
 
-  /** @returns {Array<Record<string, any>>} every readable draft. */
-  listDrafts() {
+  /** @returns {Array<Record<string, any>>} every readable draft. */  listDrafts() {
     const drafts = [];
     for (const id of this.listIds(this.draftsDir)) {
       try {
@@ -686,6 +692,7 @@ export class PersonaStore {
    */
   deleteCard(id) {
     if (!this.hasPersona(id)) throw new Error(`卡片不存在: ${id}`);
+    const removed = this.getCard(id);
     if (this.state().activePersonaId === id) this.setGlobal(null);
     try { unlinkSync(join(this.personasDir, `${id}.md`)); } catch { /* already gone */ }
     const stats = this.stats();
@@ -694,8 +701,34 @@ export class PersonaStore {
       this.writeJson(this.statsPath, stats);
     }
     try { unlinkSync(join(this.sourcesDir, `${id}.raw`)); } catch { /* no source */ }
+    this.cleanupArtifacts(removed);
     this.appendAudit({ type: 'card-delete', cardId: id });
     return { id };
+  }
+
+  /**
+   * Drop an avatar image / split plan only when no remaining card or draft still
+   * points at it (a split illustration is shared by every character draft).
+   * @param {Record<string, any>|null} card the card that was just deleted.
+   */
+  cleanupArtifacts(card) {
+    const avatar = typeof card?.avatar === 'string' ? card.avatar : '';
+    if (!avatar.startsWith('img:')) return;
+    const key = avatar.slice(4);
+    if (!/^[A-Za-z0-9._-]{1,120}$/.test(key)) return;
+    const stillUsed = [...this.listCards(), ...this.listDrafts()]
+      .some((other) => other.avatar === avatar);
+    if (stillUsed) return;
+    for (const dir of [this.imagesDir, this.avatarsDir]) {
+      try {
+        for (const name of readdirSync(dir)) {
+          if (name.startsWith(`${key}.`)) {
+            try { unlinkSync(join(dir, name)); } catch { /* already gone */ }
+          }
+        }
+      } catch { /* directory is optional */ }
+    }
+    try { unlinkSync(join(this.splitsDir, `${key}.json`)); } catch { /* no split plan */ }
   }
 
   /**
@@ -994,6 +1027,103 @@ export class PersonaStore {
    *   sections?: Record<string, string>, options?: { examples?: string, opening?: string } }} patch
    * @returns {Record<string, any>} the reloaded card.
    */
+  /**
+   * Snapshot the current card text into `history/<id>/<stamp>.md`, keeping the
+   * newest 10 versions. Best-effort: a history failure never blocks a save.
+   * @param {Record<string, any>} card card about to be overwritten.
+   */
+  archiveCard(card) {
+    if (card === null || typeof card !== 'object' || typeof card.id !== 'string') return;
+    try {
+      const dir = join(this.historyDir, card.id);
+      mkdirSync(dir, { recursive: true });
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      writeFileSync(join(dir, `${stamp}.md`), serializeCard(card), 'utf8');
+      const files = readdirSync(dir).filter((name) => name.endsWith('.md')).sort();
+      for (const old of files.slice(0, Math.max(0, files.length - 10))) {
+        try { unlinkSync(join(dir, old)); } catch { /* already gone */ }
+      }
+    } catch {
+      /* history is a convenience, never a save blocker */
+    }
+  }
+
+  /** @param {string} id @returns {Array<{ at: string, size: number }>} newest first. */
+  listHistory(id) {
+    try {
+      const dir = join(this.historyDir, id);
+      return readdirSync(dir)
+        .filter((name) => name.endsWith('.md'))
+        .sort()
+        .reverse()
+        .map((name) => ({ at: name.slice(0, -3), size: statSync(join(dir, name)).size }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** @param {string} id @param {string} at @returns {string} */
+  readHistory(id, at) {
+    if (typeof at !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(at)) throw new Error('版本号无效');
+    return readFileSync(join(this.historyDir, id, `${at}.md`), 'utf8');
+  }
+
+  /**
+   * Restore one archived version over the live card. The current state is
+   * archived first, so a restore is itself undoable.
+   * @param {string} id @param {string} at @returns {Record<string, any>} the restored card.
+   */
+  restoreHistory(id, at) {
+    const text = this.readHistory(id, at);
+    const current = this.getCard(id);
+    if (current !== null) this.archiveCard(current);
+    writeFileSync(join(this.personasDir, `${id}.md`), text, 'utf8');
+    this.appendAudit({ type: 'card-restore', cardId: id, at });
+    return this.getCard(id);
+  }
+
+  /** @param {string} name @returns {Record<string, any>|null} first card with that exact display name. */
+  findCardByName(name) {
+    const wanted = clampString(name).trim();
+    if (wanted.length === 0) return null;
+    return this.listCards().find((card) => card.broken !== true && card.name === wanted) ?? null;
+  }
+
+  /**
+   * Update an editable draft in place (the draft editor shares the card editor).
+   * @param {string} id draft id.
+   * @param {Record<string, any>} patch normalized card fields.
+   * @returns {Record<string, any>} the reloaded draft.
+   */
+  updateDraft(id, patch) {
+    if (!this.hasDraft(id)) throw new Error(`草稿不存在: ${id}`);
+    const card = this.readCard(this.draftsDir, id);
+    const sections = {};
+    for (const [key, value] of Object.entries(patch.sections ?? card.sections ?? {})) {
+      if (typeof value === 'string') sections[key] = value;
+    }
+    const next = {
+      ...card,
+      name: clampString(patch.name).trim() || card.name,
+      description: patch.description === undefined ? card.description : clampString(patch.description).trim(),
+      avatar: patch.avatar === undefined ? card.avatar : clampString(patch.avatar),
+      tags: patch.tags === undefined ? card.tags : toStringArray(patch.tags),
+      lore: patch.lore === undefined
+        ? card.lore
+        : (Array.isArray(patch.lore) ? patch.lore.map(normalizeLoreEntry).filter((entry) => entry !== null) : []),
+      sections,
+      options: {
+        examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
+        opening: patch.options === undefined
+          ? card.options.opening
+          : (patch.options.opening === 'off' ? 'off' : 'context'),
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeCard(this.draftsDir, next);
+    return this.readCard(this.draftsDir, id);
+  }
+
   updateCard(id, patch) {
     const card = this.getCard(id);
     if (card === null) throw new Error(`卡片不存在: ${id}`);
@@ -1015,10 +1145,13 @@ export class PersonaStore {
       sections,
       options: {
         examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
-        opening: (patch.options?.opening === 'off' ? 'off' : 'context'),
+        opening: patch.options === undefined
+          ? card.options.opening
+          : (patch.options.opening === 'off' ? 'off' : 'context'),
       },
       updatedAt: new Date().toISOString(),
     };
+    this.archiveCard(card);
     this.writeCard(this.personasDir, next);
     this.appendAudit({ type: 'card-save', cardId: id });
     return this.getCard(id);

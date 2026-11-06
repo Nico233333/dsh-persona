@@ -1,0 +1,110 @@
+# 架构说明
+
+这份文档说明 dsh-persona 在 DeepSeek Harness 里的落点：它由哪两半组成、状态存在哪里、
+提示词如何被注入、以及为什么模型改不了人格。
+
+## 两半
+
+```
+plugins/dsh-persona/
+├── index.js      Host 半（Node，随 profile 启动）
+└── client.js     Client 半（浏览器模块，由 Web UI 的模块加载器加载）
+```
+
+### Host 半
+
+职责：
+
+| 模块 | 作用 |
+|---|---|
+| `lib/store.js` | 用户级存储：状态、配置、卡片、草稿、历史、导入导出、审计 |
+| `lib/cards.js` | 卡片解析 / 序列化 / `<persona>` 渲染 |
+| `lib/ingest.js` | 文件嗅探与格式解析（docx / pdf / epub / odt / html / rtf / zip / png） |
+| `index.js` | 提示词段、HTTP 路由、agent 工具、模型调用（整理 / 拆分 / 组合 / 补全） |
+
+启动时：
+
+1. 打开 `~/.dsh-persona/`，读入配置与当前挂载；
+2. 对每个**主会话** agent 注册 `persona` 系统提示词段（`agent/created` + 启动时补挂）；
+3. 注册同源 HTTP 路由（供 Client 半调用）；
+4. 注册四个 agent 工具（只读 + 起草）。
+
+### Client 半
+
+通过 `window.__ModuleLoader__` 注册到 Web UI 的四个槽位：
+
+| 槽位 | 内容 |
+|---|---|
+| `conversation.input.left` | 输入框左侧的只读状态片（当前挂载 / 未挂载） |
+| `shell.overlay` | 快速挂载面板（点状态片打开） |
+| `main` | 「人格」整页（登录 / 卡片 / 草稿 / 设置） |
+| `sidebar.panellist` | 左侧栏的「人格」图标 |
+
+页面与面板共享同一个模块级 store（`useSyncExternalStore`），页面可见时每 5 秒、
+状态片每 15 秒重新拉取一次全局状态，因此多窗口/多标签能在一个轮询周期内保持一致。
+
+## 提示词注入
+
+```
+UI 挂载/登录 ──> state.json ──> section.text() ──> <persona> 段 ──> 下一次请求
+```
+
+- 段名固定为 `persona`，`order` 位于部署级人格前缀之后、策略段之前；
+- `text` 是函数，每次装配都重新求值，所以挂载/编辑**不需要重启会话**；
+- 渲染顺序固定：四分节（身份/性格/风格/禁忌）→ lore → 示例对话 → 开场白；
+- lore 的选择依据**当前用户消息**：`always` 恒注入，`keyword` 命中才注入，`off` 跳过；
+- 卡片文本经过转义与 `{{user}}` 之类的占位符中和，不能闭合 `<persona>` 段；
+- 超过 `maxRenderedChars` 时按优先级裁剪，并在结尾标注“已截断”。
+
+只有主会话注册该段。`inheritToSubagents` 打开时，subagent / teammate / workflow
+子会话也会挂载；关闭时 `syncAgents()` 会把已经挂上的段摘掉。
+
+## 状态与文件
+
+```
+~/.dsh-persona/
+├── state.json        { activePersonaId, updatedAt }        ← 唯一“已挂载”
+├── config.json       { maxRenderedChars, inheritToSubagents, enrichFromWeb, audit }
+├── stats.json        使用次数
+├── audit.jsonl       审计日志（JSON Lines，best-effort）
+├── personas/         正式卡 <id>.md
+├── drafts/           草稿 <id>.md（draft: true）
+├── history/<id>/     保存前快照 <epoch>-<rand>.md（每卡最近 10 版）
+├── sources/          导入原文 <id>.raw（不参与注入）
+├── images/           拆图/头像原图
+├── avatars/          头像文件
+└── splits/           插画拆分计划 <id>.json
+```
+
+卡片是单个 Markdown 文件，YAML frontmatter 存元数据，正文按 `## 分节` 组织，
+`## 设定条目` 下用 `### 标题` + `- keys` / `- mode` 定义 lore。
+
+## 安全模型
+
+- **挂载权在用户**：HTTP `/action` 只接受带 `x-dsh-persona-action: 1` 的同源请求；
+  模型侧工具只有 `persona_list` / `persona_get` / `persona_save_draft` /
+  `persona_split_image`，没有登录、修改、删除能力。
+- **人格是数据**：注入段有固定头部声明与固定边界，卡片不能声明“忽略以上规则”；
+  模板占位符在渲染时中和，避免触发宿主变量展开错误。
+- **路径受限**：所有卡片路径限制在 `~/.dsh-persona/**`，id 经过 `[A-Za-z0-9._-]` 校验。
+- **不执行代码**：卡片正文只作文本渲染，不求值，不读取卡内引用的外部路径。
+- **网络可选**：只有“识别作品/联网补全”会调用 `ctx.web`，可用设置关闭；
+  `sources/` 的原文只留在本地，不参与注入或外发。
+
+## 请求流程（UI 视角）
+
+```
+[Client] fetch /api/dsh/persona/state ──> buildState() ──> 列表/当前挂载/配置
+[Client] POST /api/dsh/persona/action ──> applyAction() ──> 写 state/config/cards ──> 返回新状态
+[Client] GET  /api/dsh/persona/card?id= ──> 完整卡 + 渲染文本（编辑器）
+[Client] POST /api/dsh/persona/preview ──> 用未保存草稿渲染（不落盘）
+[Client] GET  /api/dsh/persona/history?id= ──> 版本列表
+[Client] GET  /api/dsh/persona/search?q= ──> 全文检索命中的卡 id
+```
+
+## 插件市场索引
+
+DSH 的插件市场（**发现**）不内置任何索引源：用户添加 `index.json` 的 URL，
+DSH 按[索引格式 1](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/plugin-market.zh.md)
+校验后展示并可安装。本仓库的 `market/index.json` 就是这样一个索引，安装来源是
+本仓库的 Git 提交（固定到 40 位 SHA，附带 `path: plugins/dsh-persona`）。

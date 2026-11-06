@@ -1,9 +1,16 @@
 {
   "name": "dsh-persona",
-  "version": "1.6.0",
-  "private": true,
-  "description": "Global persona system for DeepSeek Harness: user-level persona cards, one global login shared by every session, a dedicated login page, and any-format persona import.",
-  "keywords": ["dsh", "dsh-plugin", "persona", "character-card", "system-prompt"],
+  "version": "1.7.0",
+  "description": "Global persona system for DeepSeek Harness: one persona mounted across every session, a dedicated login page, an editable card library, and any-format import.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "persona",
+    "character-card",
+    "sillytavern",
+    "system-prompt"
+  ],
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -19,7 +26,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -34,5 +42,18 @@
       ]
     }
   },
-  "license": "MIT"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nico233333/dsh-persona.git",
+    "directory": "plugins/dsh-persona"
+  },
+  "homepage": "https://github.com/Nico233333/dsh-persona#readme",
+  "bugs": {
+    "url": "https://github.com/Nico233333/dsh-persona/issues"
+  },
+  "author": "Nico",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.0"
+  }
 }

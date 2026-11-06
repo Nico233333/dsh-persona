@@ -132,6 +132,29 @@ source:
   check('updateCard options', updated.options.examples === 'always' && updated.options.opening === 'off', JSON.stringify(updated.options));
   check('updateCard keeps id', updated.id === promoted.id);
 
+  // A source-only update (e.g. recording the work before web enrichment) must
+  // not silently flip the editor's opening/examples switches.
+  const sourced = store.updateCard(promoted.id, { source: { work: '测试作品' } });
+  check('updateCard source work', sourced.source.work === '测试作品', JSON.stringify(sourced.source));
+  check('updateCard keeps options on source-only patch', sourced.options.examples === 'always' && sourced.options.opening === 'off', JSON.stringify(sourced.options));
+  check('updateCard keeps sections on source-only patch', sourced.sections.identity === '新身份。');
+
+  // Version history: every save snapshots the previous state; restore is undoable.
+  const history = store.listHistory(promoted.id);
+  check('history has versions', history.length >= 2, String(history.length));
+  const restored = store.restoreHistory(promoted.id, history[0].at);
+  check('history restore works', typeof restored?.sections === 'object');
+  check('restore adds another version', store.listHistory(promoted.id).length > history.length, String(store.listHistory(promoted.id).length));
+
+  // Draft editing shares the card editor payload.
+  const draft = store.saveDraft({ name: '草稿角色', mode: 'strict', sections: { identity: '旧身份。' } });
+  const draftCard = store.getDraft(draft.draftId);
+  check('draft readable', draftCard?.draft === true);
+  const editedDraft = store.updateDraft(draft.draftId, { name: '草稿角色 · 改', sections: { identity: '新身份。' } });
+  check('draft edit name', editedDraft.name === '草稿角色 · 改', editedDraft.name);
+  check('draft edit body', editedDraft.sections.identity === '新身份。');
+  check('draft stays draft', editedDraft.draft === true);
+
   // Editor preview renders without writing to disk.
   const preview = renderPreviewCard({
     name: '预览人格',
