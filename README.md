@@ -59,15 +59,15 @@ DeepSeek Harness 默认在每个会话里只有一个“助手”。这个插件
 2. 在 Harness 里用插件管理器安装并指向该目录（`install_bundle`，source 记为 `link:<绝对路径>`）；
 3. 启用插件，**重启应用**（宿主半只在启动时加载）。
 
-### 方式二：从 Git 仓库安装
+### 方式二：从 Git 仓库安装（固定提交）
 
 ```text
 plugin_manager install_bundle
-  target: git+https://github.com/Nico233333/dsh-persona.git#<commit>
-  path:   plugins/dsh-persona
+  target: git+https://github.com/Nico233333/dsh-persona.git#b1a4e58e385e52e4dfcc9bfd6c25cd95aa7af841&path:/plugins/dsh-persona
 ```
 
-`<commit>` 用仓库里的 40 位提交 SHA（固定版本，避免拉到未发布的改动）。
+`#` 后面是 40 位提交 SHA（固定版本，避免拉到未发布的改动）；`path:` 指向仓库里的插件目录。
+需要 pnpm 能通过 https 读取该仓库。
 
 ### 方式三：DSH 插件市场（发现）
 
