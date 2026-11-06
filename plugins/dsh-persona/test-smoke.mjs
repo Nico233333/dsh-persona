@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PersonaStore } from './lib/store.js';
-import { parseCard, renderPersona } from './lib/cards.js';
+import { parseCard, renderPersona, selectLore } from './lib/cards.js';
 import { renderPreviewCard } from './index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
@@ -160,6 +160,103 @@ source:
   check('text card name derived', textCard.name === '祀', textCard.name);
   const textRendered = renderPersona(store.getCard(textCard.id), { includeExamples: false, includeOpening: false });
   check('text card keeps raw text', textRendered.includes('她是一位把权能藏在画笔下的人。') && textRendered.includes('第二行。'));
+
+  // Keyword lore selection: only entries whose trigger words appear are injected.
+  const loreCard = {
+    id: 'lore-demo',
+    name: '设定演示',
+    sections: { identity: '正文。' },
+    lore: [
+      { title: '十年之约', keys: ['十年', '迟到'], mode: 'keyword', content: '十年内容。' },
+      { title: '常驻设定', keys: [], mode: 'always', content: '常驻内容。' },
+      { title: '关闭设定', keys: ['关闭'], mode: 'off', content: '关闭内容。' },
+    ],
+  };
+  const loreHit = renderPersona(loreCard, { userText: '你又一次迟到了，迟了十年。' });
+  check('lore keyword hit included', loreHit.includes('十年内容。'));
+  check('lore always included', loreHit.includes('常驻内容。'));
+  check('lore off excluded', !loreHit.includes('关闭内容。'));
+  const loreMiss = renderPersona(loreCard, { userText: '今天天气不错。' });
+  check('lore keyword miss excluded', !loreMiss.includes('十年内容。'));
+  check('lore miss keeps always', loreMiss.includes('常驻内容。'));
+  const loreAll = renderPersona(loreCard, {});
+  check('lore without user text renders all non-off', loreAll.includes('十年内容。') && loreAll.includes('常驻内容。') && !loreAll.includes('关闭内容。'));
+  check('selectLore count', selectLore(loreCard.lore, '十年').length === 2, String(selectLore(loreCard.lore, '十年').length));
+  check('selectLore excludes off without text', selectLore(loreCard.lore, undefined).length === 2);
+
+  const previewSimulated = renderPreviewCard({
+    name: '设定演示',
+    sections: { identity: '正文。' },
+    lore: [{ title: '十年之约', keys: ['十年'], mode: 'keyword', content: '十年内容。' }],
+    options: { examples: 'off', opening: 'off' },
+  }, '迟了十年');
+  check('preview keyword hit', previewSimulated.text.includes('十年内容。') && previewSimulated.loreSelected === 1);
+  const previewSimulatedMiss = renderPreviewCard({
+    name: '设定演示',
+    sections: { identity: '正文。' },
+    lore: [{ title: '十年之约', keys: ['十年'], mode: 'keyword', content: '十年内容。' }],
+    options: { examples: 'off', opening: 'off' },
+  }, '天气不错');
+  check('preview keyword miss', !previewSimulatedMiss.text.includes('十年内容。') && previewSimulatedMiss.loreSelected === 0);
+
+  // Import: SillyTavern v2 JSON maps deterministically.
+  const stJson = {
+    spec: 'chara_card_v2',
+    data: {
+      name: '祀',
+      description: '她是一位把权能藏在画笔下的人。',
+      personality: '嘴硬心软。',
+      scenario: '帝江号舷窗。',
+      first_mes: '来得倒挺快。',
+      mes_example: '<user>hi</user>\n<assistant>哼。</assistant>',
+      creator_notes: '测试卡',
+      tags: ['终末地'],
+      character_book: {
+        entries: [
+          { name: '十年之约', keys: ['十年', '迟到'], content: '十年内容。', enabled: true },
+          { name: '关闭的', keys: ['关闭'], content: '不该出现。', enabled: false },
+        ],
+      },
+    },
+  };
+  const importedSt = store.importText({ text: JSON.stringify(stJson), filename: 'shi.json' });
+  check('import sillytavern format', importedSt.format === 'sillytavern', importedSt.format);
+  check('import sillytavern name', importedSt.card.name === '祀', importedSt.card.name);
+  check('import sillytavern identity/scenario', importedSt.card.sections.identity.includes('帝江号舷窗'), importedSt.card.sections.identity);
+  check('import sillytavern opening', importedSt.card.sections.opening === '来得倒挺快。');
+  check('import sillytavern lore modes', importedSt.card.lore.length === 2
+    && importedSt.card.lore[0].mode === 'keyword' && importedSt.card.lore[1].mode === 'off', JSON.stringify(importedSt.card.lore));
+
+  // Import: our Markdown card format keeps sections and lore.
+  const importedMd = store.importText({ text: handWritten, filename: 'catgirl.md' });
+  check('import markdown format', importedMd.format === 'markdown', importedMd.format);
+  check('import markdown sections', importedMd.card.sections.identity === '你是猫娘助手。', importedMd.card.sections.identity);
+  check('import markdown lore', importedMd.card.lore.length === 1 && importedMd.card.lore[0].keys[0] === '代号');
+
+  // Import: plain text lands verbatim in identity.
+  const importedText = store.importText({ text: '第一行是名字\n正文。', filename: 'plain.txt' });
+  check('import text format', importedText.format === 'text', importedText.format);
+  check('import text verbatim', importedText.card.sections.identity === '第一行是名字\n正文。');
+
+  // createCard / deleteCard; deleting the logged-in card clears the login.
+  const created = store.createCard({
+    name: '新建卡',
+    tags: ['t'],
+    sections: { identity: '新建正文。' },
+    lore: [{ title: '条目', keys: ['k'], mode: 'keyword', content: '条目内容。' }],
+  });
+  check('createCard exists', store.hasPersona(created.id) && created.lore.length === 1, JSON.stringify(created.lore));
+  store.setGlobal(created.id);
+  const deleted = store.deleteCard(created.id);
+  check('deleteCard id', deleted.id === created.id);
+  check('deleteCard clears login', store.effective('sess-3') === null);
+  check('deleteCard removes file', !store.hasPersona(created.id));
+
+  // Export round-trip: exported Markdown parses back to the same shape.
+  const exported = store.exportText(promoted.id);
+  const reparsed = parseCard(exported.text, promoted.id);
+  check('export filename', exported.filename.endsWith('.md'));
+  check('export parses back', reparsed.sections.identity === '新身份。' && reparsed.lore.length === 1, JSON.stringify(reparsed.sections));
 
   // Render
   const rendered = renderPersona(card, { includeExamples: true, includeOpening: true });

@@ -223,6 +223,27 @@ export function parseLore(content) {
   return entries;
 }
 
+/**
+ * Filter lore entries for one prompt: `always` entries stay, `off` entries are
+ * dropped, and `keyword` entries appear only when the current user text
+ * mentions one of their trigger keys. Without user text (first assembly,
+ * editor preview) every non-`off` entry stays, which is the legacy behavior.
+ * @param {Array<{title: string, keys: string[], mode: string, content: string}>} lore
+ * @param {string|undefined} userText latest user message, when known.
+ * @returns {Array<{title: string, keys: string[], mode: string, content: string}>}
+ */
+export function selectLore(lore, userText) {
+  const entries = Array.isArray(lore) ? lore : [];
+  const text = typeof userText === 'string' ? userText.toLowerCase() : null;
+  if (text === null || text.length === 0) return entries.filter((entry) => entry?.mode !== 'off');
+  return entries.filter((entry) => {
+    if (entry?.mode === 'off') return false;
+    if (entry?.mode === 'always') return true;
+    const keys = Array.isArray(entry?.keys) ? entry.keys : [];
+    return keys.some((key) => typeof key === 'string' && key.length > 0 && text.includes(key.toLowerCase()));
+  });
+}
+
 /** @param {unknown} value @returns {string} */
 export function yamlScalar(value) {
   if (value === null || value === undefined) return 'null';
@@ -288,7 +309,9 @@ export function serializeCard(card) {
 /**
  * Render the fixed `<persona>` block injected into a main session's system prompt.
  * @param {Record<string, any>} card normalized card.
- * @param {{ includeExamples?: boolean, includeOpening?: boolean }} options which optional sections to include.
+ * @param {{ includeExamples?: boolean, includeOpening?: boolean, userText?: string }} options
+ *   which optional sections to include, and the latest user message used to
+ *   select keyword lore entries (omit to render every non-`off` entry).
  * @returns {string}
  */
 export function renderPersona(card, options = {}) {
@@ -301,9 +324,8 @@ export function renderPersona(card, options = {}) {
       parts.push(`## ${title}`, escapeText(content.trim()), '');
     }
   }
-  const lore = Array.isArray(card.lore) ? card.lore : [];
-  for (const entry of lore) {
-    if (entry.mode === 'off' || typeof entry.content !== 'string' || entry.content.trim().length === 0) continue;
+  for (const entry of selectLore(card.lore, options.userText)) {
+    if (typeof entry.content !== 'string' || entry.content.trim().length === 0) continue;
     parts.push(`### ${escapeText(String(entry.title ?? '条目').trim())}`, escapeText(entry.content.trim()), '');
   }
   if (options.includeExamples === true && typeof sections.examples === 'string' && sections.examples.trim().length > 0) {

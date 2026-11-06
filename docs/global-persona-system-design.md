@@ -821,6 +821,30 @@ persona_save_draft({
 
 待验证（刷新页面即可，纯客户端改动）：侧栏「人格」页出现三个 tab、卡片页能进编辑器、草稿页能保存并挂载、设置里找不到「人格」。
 
+## 附录 F. v0.8 卡片管理与关键词设定（2026-11-06）
+
+### lore 关键词触发
+
+- `renderPersona` 新增 `userText`：`mode=always` 常驻、`mode=off` 丢弃、`mode=keyword` 只在当前用户消息命中任一 `keys` 时注入；未知上下文（首轮装配、编辑器预览）沿用旧行为（注入全部非 `off`），保证不丢信息。
+- 命中来源：每个主会话在 `agent/pre-step` 记录最新用户消息（拼接 text block），prompt section 组装时读取该缓存；listener 只记录并 `return next()`，从不改变 step 决策。
+- 诊断接口新增 `userChars / loreTotal / loreSelected`，可直接核对某会话本轮命中几条设定。
+- 编辑器新增「模拟一条用户消息」，`POST /preview` 接受 `userText`，预览显示「设定命中 k/n」。
+- 实测收益：祀卡 7 条设定全为 keyword；旧逻辑每轮注入 4797 字符，命中 0 条时只剩常驻正文（约 2930 字符），按对话内容通常命中 1–3 条。
+
+### 卡片管理
+
+- 新增动作：`createCard`（编辑器新建）、`deleteCard`（删除；挂载中的卡会先卸载）、`importCards`（多文件，单次最多 20）。
+- 新增只读路由：`GET /export?id=` 下载单卡 `.md`（带 `Content-Disposition`）。
+- 导入识别：SillyTavern v2 JSON（`name / description / scenario / personality / first_mes / mes_example / system_prompt / character_book.entries`）确定性映射；本系统 Markdown 卡（frontmatter + 六分节 + lore）直接解析；其他文本按原文建卡（identity 逐字保存）。
+- 卡片库工具栏：新建、导入文件（`.md/.json/.txt`，多选）、搜索（名字/描述/标签）、标签筛选、排序（最近修改/名字/使用次数）。
+- 卡片操作：编辑（新增设定条目编辑器：标题/关键词/模式/正文）、导出、删除（二次确认）。
+- `state.cards` 新增 `createdAt / updatedAt / loreCount`，供列表排序与标注。
+
+### 待验证
+
+1. Host 重载后：`/export`、`createCard / deleteCard / importCards` 可用；诊断的 `loreSelected` 随用户消息变化。
+2. 刷新页面后：卡片库工具栏、新建/导入/导出/删除、编辑器的设定条目与模拟预览均正常。
+
 
 
 

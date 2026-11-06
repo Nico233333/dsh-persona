@@ -15,7 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
-import { renderPersona } from './lib/cards.js';
+import { renderPersona, selectLore } from './lib/cards.js';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
@@ -54,6 +54,28 @@ function isSafeCardId(value) {
 /** @param {string} value @returns {boolean} */
 function isSafeSessionId(value) {
   return typeof value === 'string' && SESSION_ID_PATTERN.test(value);
+}
+
+/**
+ * Extract the plain text of the user messages entering a step, used to decide
+ * which keyword lore entries are relevant for this turn.
+ * @param {unknown} messages
+ * @returns {string}
+ */
+function userTextOf(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  const parts = [];
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object' || message.role !== 'user') continue;
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block !== null && typeof block === 'object' && block.type === 'text'
+        && typeof block.text === 'string' && block.text.trim().length > 0) {
+        parts.push(block.text);
+      }
+    }
+  }
+  return parts.join('\n').trim();
 }
 
 /** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} payload */
@@ -114,6 +136,9 @@ function cardSummary(card, stats) {
     lastActivatedAt: stats[card.id]?.lastActivatedAt ?? null,
     examples: card.options?.examples ?? 'once',
     opening: card.options?.opening ?? 'context',
+    createdAt: card.createdAt ?? null,
+    updatedAt: card.updatedAt ?? null,
+    loreCount: Array.isArray(card.lore) ? card.lore.length : 0,
   };
 }
 
@@ -175,6 +200,7 @@ function applyAction(deps, body) {
   const action = typeof body.action === 'string' ? body.action : '';
   const sessionId = isSafeSessionId(body.sessionId) ? body.sessionId : undefined;
   const cardId = isSafeCardId(body.cardId) ? body.cardId : undefined;
+  let resultExtra = null;
   switch (action) {
     case 'loginInput': {
       const input = typeof body.input === 'string' ? body.input.trim() : '';
@@ -225,33 +251,49 @@ function applyAction(deps, body) {
     }
     case 'saveCard': {
       if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
-      const input = body.card;
-      if (input === null || typeof input !== 'object') return { ok: false, error: 'invalid-card' };
-      const name = typeof input.name === 'string' ? input.name.trim() : '';
-      if (name.length === 0) return { ok: false, error: 'name-required', message: '人格名不能为空' };
-      if (name.length > 80) return { ok: false, error: 'name-too-long', message: '人格名最多 80 字' };
-      const sections = {};
-      let total = 0;
-      for (const key of SECTION_KEYS) {
-        const value = input.sections?.[key];
-        if (typeof value !== 'string') continue;
-        if (value.length > 24000) return { ok: false, error: 'section-too-long', message: `「${key}」这一段太长了` };
-        total += value.length;
-        if (value.trim().length > 0) sections[key] = value.trim();
+      const normalized = normalizeCardInput(body.card);
+      if (normalized.ok !== true) return normalized;
+      store.updateCard(cardId, normalized.card);
+      break;
+    }
+    case 'createCard': {
+      const normalized = normalizeCardInput(body.card);
+      if (normalized.ok !== true) return normalized;
+      const created = store.createCard(normalized.card);
+      resultExtra = { createdCardId: created.id };
+      break;
+    }
+    case 'deleteCard': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      store.deleteCard(cardId);
+      break;
+    }
+    case 'importCards': {
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0) return { ok: false, error: 'empty-import', message: '没有可导入的文件' };
+      const imported = [];
+      const failures = [];
+      for (const item of items.slice(0, 20)) {
+        try {
+          const result = store.importText({ text: item?.text, filename: item?.filename });
+          imported.push({
+            id: result.card.id,
+            name: result.card.name,
+            format: result.format,
+            filename: String(item?.filename ?? ''),
+          });
+        } catch (error) {
+          failures.push({ filename: String(item?.filename ?? ''), message: String(error?.message ?? error) });
+        }
       }
-      if (total > 60000) return { ok: false, error: 'card-too-large', message: '整张卡超过 60000 字，先精简一下' };
-      const tags = Array.isArray(input.tags)
-        ? input.tags.map((tag) => String(tag).trim()).filter((tag) => tag.length > 0).slice(0, 12)
-        : [];
-      const examples = ['once', 'always', 'off'].includes(input.options?.examples) ? input.options.examples : 'once';
-      const opening = input.options?.opening === 'off' ? 'off' : 'context';
-      store.updateCard(cardId, {
-        name,
-        description: typeof input.description === 'string' ? input.description : '',
-        tags,
-        sections,
-        options: { examples, opening },
-      });
+      if (imported.length === 0) {
+        return {
+          ok: false,
+          error: 'import-failed',
+          message: failures.map((failure) => `${failure.filename}: ${failure.message}`).join('; '),
+        };
+      }
+      resultExtra = { imported, failures };
       break;
     }
     case 'deleteDraft': {
@@ -262,7 +304,8 @@ function applyAction(deps, body) {
     default:
       return { ok: false, error: `unknown-action:${action}` };
   }
-  return buildState(deps, sessionId);
+  const state = buildState(deps, sessionId);
+  return resultExtra === null ? state : { ...state, ...resultExtra };
 }
 
 /** @param {Record<string, any>} card */
@@ -282,11 +325,63 @@ function publicCard(card) {
 }
 
 /**
+ * Validate one editor payload into the parts store.createCard/updateCard accept.
+ * @param {Record<string, any>} input editor state.
+ * @returns {{ ok: true, card: Record<string, any> } | { ok: false, error: string, message?: string }}
+ */
+function normalizeCardInput(input) {
+  if (input === null || typeof input !== 'object') return { ok: false, error: 'invalid-card', message: '卡片数据无效' };
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (name.length === 0) return { ok: false, error: 'name-required', message: '人格名不能为空' };
+  if (name.length > 80) return { ok: false, error: 'name-too-long', message: '人格名最多 80 字' };
+  const sections = {};
+  let total = 0;
+  for (const key of SECTION_KEYS) {
+    const value = input.sections?.[key];
+    if (typeof value !== 'string') continue;
+    if (value.length > 24000) return { ok: false, error: 'section-too-long', message: `「${key}」这一段太长了` };
+    total += value.length;
+    if (value.trim().length > 0) sections[key] = value.trim();
+  }
+  if (total > 60000) return { ok: false, error: 'card-too-large', message: '整张卡超过 60000 字，先精简一下' };
+  const tags = Array.isArray(input.tags)
+    ? input.tags.map((tag) => String(tag).trim()).filter((tag) => tag.length > 0).slice(0, 12)
+    : [];
+  const lore = [];
+  for (const entry of Array.isArray(input.lore) ? input.lore : []) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+    const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+    if (title.length === 0 || content.length === 0) continue;
+    const keys = Array.isArray(entry.keys)
+      ? entry.keys.map((key) => String(key).trim()).filter((key) => key.length > 0).slice(0, 32)
+      : [];
+    const mode = ['keyword', 'always', 'off'].includes(entry.mode) ? entry.mode : keys.length > 0 ? 'keyword' : 'always';
+    lore.push({ title, keys, mode, content });
+  }
+  return {
+    ok: true,
+    card: {
+      name,
+      description: typeof input.description === 'string' ? input.description.trim().slice(0, 200) : '',
+      tags,
+      sections,
+      lore,
+      options: {
+        examples: ['once', 'always', 'off'].includes(input.options?.examples) ? input.options.examples : 'once',
+        opening: input.options?.opening === 'off' ? 'off' : 'context',
+      },
+    },
+  };
+}
+
+/**
  * Render an unsaved editor draft, so the settings editor can show exactly what
  * the model would receive without writing to disk.
  * @param {Record<string, any>} input editor state.
+ * @param {string} [userText] optional simulated user message for keyword lore.
  */
-export function renderPreviewCard(input) {
+export function renderPreviewCard(input, userText) {
   const sections = {};
   for (const key of SECTION_KEYS) {
     const value = input?.sections?.[key];
@@ -314,8 +409,20 @@ export function renderPreviewCard(input) {
     options,
     lore,
   };
-  const text = renderPersona(card, { includeExamples: options.examples !== 'off', includeOpening: options.opening !== 'off' });
-  return { text, chars: text.length, truncated: text.includes('已截断') };
+  const simulated = typeof userText === 'string' && userText.trim().length > 0 ? userText : undefined;
+  const text = renderPersona(card, {
+    includeExamples: options.examples !== 'off',
+    includeOpening: options.opening !== 'off',
+    userText: simulated,
+  });
+  return {
+    text,
+    chars: text.length,
+    truncated: text.includes('已截断'),
+    loreTotal: lore.length,
+    loreSelected: selectLore(lore, simulated).length,
+    simulated: simulated !== undefined,
+  };
 }
 
 /**
@@ -391,7 +498,29 @@ async function handleRequest(deps, req, res) {
         return null;
       });
       if (body === null) return;
-      sendJson(res, 200, { ok: true, ...renderPreviewCard(body.card) });
+      sendJson(res, 200, { ok: true, ...renderPreviewCard(body.card, typeof body.userText === 'string' ? body.userText : undefined) });
+      return;
+    }
+    if (rest === '/export' || rest === '/export/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      try {
+        const { filename, text } = deps.store.exportText(id);
+        const body = Buffer.from(text, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Length': body.length,
+          'Content-Disposition': `attachment; filename="${id}.md"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(body);
+      } catch {
+        sendJson(res, 404, { ok: false, error: 'card-not-found' });
+      }
       return;
     }
     if (rest === '/action' || rest === '/action/') {
@@ -424,8 +553,23 @@ async function handleRequest(deps, req, res) {
           main: isMainSession(agent),
           sections: null,
           personaChars: 0,
+          userChars: 0,
+          loreTotal: 0,
+          loreSelected: 0,
           error: null,
         };
+        try {
+          const effective = deps.store.effective(String(agent.id));
+          const card = effective === null ? null : deps.store.getCard(effective.personaId);
+          if (card !== null) {
+            const userText = deps.userText?.(String(agent.id));
+            item.userChars = typeof userText === 'string' ? userText.length : 0;
+            item.loreTotal = Array.isArray(card.lore) ? card.lore.length : 0;
+            item.loreSelected = selectLore(card.lore, userText).length;
+          }
+        } catch {
+          /* diagnostics is best-effort */
+        }
         try {
           const systemPrompt = deps.ctx.get('systemPrompt');
           if (systemPrompt?.assemble !== undefined) {
@@ -472,6 +616,8 @@ export function apply(ctx) {
   const examplesSeen = new Set();
   /** @type {Map<string, () => void>} per-agent prompt-section disposers */
   const agentDisposers = new Map();
+  /** @type {Map<string, string>} last user message per agent, kept for keyword lore */
+  const lastUserText = new Map();
 
   /**
    * Render the effective persona for one main-session agent.
@@ -492,6 +638,7 @@ export function apply(ctx) {
     return renderPersona(card, {
       includeExamples: examplesMode === 'always' || (examplesMode === 'once' && firstSighting),
       includeOpening: (card.options?.opening ?? 'context') !== 'off',
+      userText: lastUserText.get(sessionId),
     });
   }
 
@@ -505,18 +652,36 @@ export function apply(ctx) {
     if (agentDisposers.has(agent.id)) return true;
     if (!isMainSession(agent)) return false;
     try {
-      const dispose = agent.ctx.effect(() => agent.ctx.systemPrompt.section({
-        name: 'persona',
-        order: PERSONA_SECTION_ORDER,
-        text: () => {
+      const dispose = agent.ctx.effect(() => {
+        const sectionDispose = agent.ctx.systemPrompt.section({
+          name: 'persona',
+          order: PERSONA_SECTION_ORDER,
+          text: () => {
+            try {
+              return renderForAgent(agent);
+            } catch (error) {
+              logger.warn?.(`dsh-persona: failed to render persona for ${String(agent.id)}: ${String(error?.message ?? error)}`);
+              return '';
+            }
+          },
+        });
+        // Remember the latest user message so keyword lore can be selected when
+        // the prompt is assembled for this step. The listener never owns the
+        // decision: it only records text and passes `next()` through.
+        const preStepDispose = agent.ctx.on('agent/pre-step', async (payload, next) => {
           try {
-            return renderForAgent(agent);
-          } catch (error) {
-            logger.warn?.(`dsh-persona: failed to render persona for ${String(agent.id)}: ${String(error?.message ?? error)}`);
-            return '';
+            const text = userTextOf(payload?.messages);
+            if (text.length > 0) lastUserText.set(agent.id, text);
+          } catch {
+            /* prompt bookkeeping must never block a step */
           }
-        },
-      }), 'dsh-persona: persona prompt section');
+          return next();
+        });
+        return () => {
+          try { sectionDispose(); } catch { /* already disposed */ }
+          try { preStepDispose(); } catch { /* already disposed */ }
+        };
+      }, 'dsh-persona: persona prompt section');
       agentDisposers.set(agent.id, dispose);
       return true;
     } catch (error) {
@@ -552,6 +717,7 @@ export function apply(ctx) {
     for (const key of examplesSeen) {
       if (key.startsWith(prefix)) examplesSeen.delete(key);
     }
+    lastUserText.delete(agent.id);
   });
 
   ctx.effect(() => () => {
@@ -560,6 +726,7 @@ export function apply(ctx) {
     }
     agentDisposers.clear();
     examplesSeen.clear();
+    lastUserText.clear();
   }, 'dsh-persona: dispose agent registrations');
 
   // Same-origin route for the Client half (badge, drawer, settings page).
@@ -573,7 +740,13 @@ export function apply(ctx) {
             kind: 'prefix',
             path: ROUTE_PREFIX,
             handler: (req, res) => {
-              handleRequest({ ctx, store, logger, isAttached: (id) => agentDisposers.has(id) }, req, res).catch((error) => {
+              handleRequest({
+                ctx,
+                store,
+                logger,
+                isAttached: (id) => agentDisposers.has(id),
+                userText: (id) => lastUserText.get(id),
+              }, req, res).catch((error) => {
                 logger.warn?.(`dsh-persona: request handling failed: ${String(error?.message ?? error)}`);
                 try { res.destroy(); } catch { /* response already closed */ }
               });

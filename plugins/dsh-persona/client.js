@@ -216,6 +216,16 @@ window.__ModuleLoader__.load({
         : null;
     }
 
+    /** Trigger a same-origin card download through the Host export route. */
+    function downloadCard(card) {
+      const link = document.createElement('a');
+      link.href = `${API}/export?id=${encodeURIComponent(card.id)}`;
+      link.download = `${card.id}.md`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+
     // ---------------------------------------------------------------------
     // Composer status chip (read-only)
     // ---------------------------------------------------------------------
@@ -417,6 +427,10 @@ window.__ModuleLoader__.load({
       const state = useStore();
       const [tab, setTab] = React.useState('login');
       const [editing, setEditing] = React.useState(null);
+      const [query, setQuery] = React.useState('');
+      const [tagFilter, setTagFilter] = React.useState(null);
+      const [sortBy, setSortBy] = React.useState('updated');
+      const fileInputRef = React.useRef(null);
 
       React.useEffect(() => {
         void loadState(null);
@@ -427,6 +441,21 @@ window.__ModuleLoader__.load({
       const login = data?.login ?? null;
       const cards = Array.isArray(data?.cards) ? data.cards : [];
       const drafts = Array.isArray(data?.drafts) ? data.drafts : [];
+
+      const tagList = Array.from(new Set(cards.flatMap((card) => (Array.isArray(card.tags) ? card.tags : [])))).sort();
+      const visibleCards = cards
+        .filter((card) => {
+          if (tagFilter !== null && !(card.tags ?? []).includes(tagFilter)) return false;
+          const needle = query.trim().toLowerCase();
+          if (needle.length === 0) return true;
+          const hay = `${card.name} ${card.description ?? ''} ${(card.tags ?? []).join(' ')}`.toLowerCase();
+          return hay.includes(needle);
+        })
+        .sort((left, right) => {
+          if (sortBy === 'name') return String(left.name).localeCompare(String(right.name));
+          if (sortBy === 'activations') return (right.activations ?? 0) - (left.activations ?? 0);
+          return String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? ''));
+        });
 
       const pageStyle = {
         height: '100%',
@@ -462,17 +491,85 @@ window.__ModuleLoader__.load({
         },
       }, label);
 
+      const removeCard = (card) => {
+        const note = card.id === login?.id ? '（当前挂载中，会先卸载）' : '';
+        if (!window.confirm(`删除人格卡「${card.name}」${note}？此操作不可恢复。`)) return;
+        void act('deleteCard', { cardId: card.id }).then((result) => {
+          if (result !== null) toast(`已删除「${card.name}」`);
+        });
+      };
+
+      const onFilesPicked = async (event) => {
+        const files = Array.from(event.target.files ?? []);
+        event.target.value = '';
+        if (files.length === 0) return;
+        const items = [];
+        for (const file of files) {
+          try {
+            items.push({ filename: file.name, text: await file.text() });
+          } catch {
+            /* unreadable file: skipped, the rest still import */
+          }
+        }
+        if (items.length === 0) return;
+        const result = await act('importCards', { items });
+        if (result !== null) {
+          const count = Array.isArray(result.imported) ? result.imported.length : 0;
+          toast(count > 0 ? `已导入 ${count} 张人格卡` : '导入完成');
+          setTab('cards');
+        }
+      };
+
       if (editing !== null) {
         return h('div', { style: pageStyle },
           h('div', { style: containerStyle },
             h(CardEditor, {
-              cardId: editing,
+              cardId: editing === '__new__' ? null : editing,
               onClose: (saved) => {
                 setEditing(null);
                 if (saved === true) void loadState(null);
               },
             })));
       }
+
+      const cardsToolbar = h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+        h('button', { type: 'button', style: buttonStyle('primary'), onClick: () => setEditing('__new__') }, '＋ 新建'),
+        h('button', { type: 'button', style: buttonStyle(), onClick: () => fileInputRef.current?.click() }, '导入文件'),
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          multiple: true,
+          accept: '.md,.markdown,.json,.txt,application/json,text/plain,text/markdown',
+          style: { display: 'none' },
+          onChange: (event) => { void onFilesPicked(event); },
+        }),
+        h('input', {
+          value: query,
+          placeholder: '搜索名字、描述、标签…',
+          onChange: (event) => setQuery(event.target.value),
+          style: { ...inputStyle(), width: 'auto', flex: '1 1 180px', minWidth: 120 },
+        }),
+        h('select', {
+          value: sortBy,
+          onChange: (event) => setSortBy(event.target.value),
+          style: { ...inputStyle(), width: 'auto', flex: '0 0 128px' },
+        },
+        h('option', { value: 'updated' }, '最近修改'),
+        h('option', { value: 'name' }, '名字'),
+        h('option', { value: 'activations' }, '使用次数')));
+
+      const tagChips = tagList.length === 0 ? null : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+        h('button', {
+          type: 'button',
+          onClick: () => setTagFilter(null),
+          style: { ...buttonStyle(tagFilter === null ? 'primary' : 'ghost'), fontSize: 11, padding: '1px 8px' },
+        }, '全部'),
+        tagList.map((tag) => h('button', {
+          key: tag,
+          type: 'button',
+          onClick: () => setTagFilter(tagFilter === tag ? null : tag),
+          style: { ...buttonStyle(tagFilter === tag ? 'primary' : 'ghost'), fontSize: 11, padding: '1px 8px' },
+        }, tag)));
 
       return h('div', { style: pageStyle },
         h('div', { style: containerStyle },
@@ -526,16 +623,25 @@ window.__ModuleLoader__.load({
             : null,
 
           tab === 'cards'
-            ? (cards.length === 0
-              ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
-                '还没有人格卡。到「登录」输入一段人格原文，或在对话里让模型生成草稿。')
-              : h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10 } },
-                cards.map((card) => h(SettingsCard, {
-                  key: card.id,
-                  card,
-                  loginId: login?.id ?? null,
-                  onEdit: (id) => setEditing(id),
-                }))))
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+              cardsToolbar,
+              tagChips,
+              cards.length === 0
+                ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
+                  '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')
+                : (visibleCards.length === 0
+                  ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
+                    '没有匹配的卡片，换个搜索词或标签试试。')
+                  : h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10 } },
+                    visibleCards.map((card) => h(SettingsCard, {
+                      key: card.id,
+                      card,
+                      isLogin: login?.id === card.id,
+                      busy,
+                      onEdit: (id) => setEditing(id),
+                      onExport: (item) => downloadCard(item),
+                      onDelete: (item) => removeCard(item),
+                    })))))
             : null,
 
           tab === 'drafts'
@@ -648,14 +754,43 @@ window.__ModuleLoader__.load({
         control);
     }
 
+    function blankCardDraft() {
+      return {
+        name: '',
+        description: '',
+        tags: '',
+        sections: {},
+        lore: [],
+        options: { examples: 'once', opening: 'context' },
+      };
+    }
+
+    /** Convert editor lore rows (keys kept as text) into the payload shape. */
+    function lorePayload(lore) {
+      return (Array.isArray(lore) ? lore : [])
+        .map((entry) => ({
+          title: String(entry.title ?? '').trim(),
+          keys: String(entry.keys ?? '').split(/[,，、]/u).map((key) => key.trim()).filter((key) => key.length > 0),
+          mode: entry.mode,
+          content: String(entry.content ?? '').trim(),
+        }))
+        .filter((entry) => entry.title.length > 0 && entry.content.length > 0);
+    }
+
     function CardEditor(props) {
       const { cardId, onClose } = props;
-      const [draft, setDraft] = React.useState(null);
+      const isNew = cardId === null;
+      const [draft, setDraft] = React.useState(isNew ? blankCardDraft() : null);
       const [preview, setPreview] = React.useState(null);
+      const [simulate, setSimulate] = React.useState('');
       const [error, setError] = React.useState(null);
       const [saving, setSaving] = React.useState(false);
 
       React.useEffect(() => {
+        if (isNew) {
+          setDraft(blankCardDraft());
+          return undefined;
+        }
         let alive = true;
         fetch(`${API}/card?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
           .then(async (response) => {
@@ -670,13 +805,18 @@ window.__ModuleLoader__.load({
               description: card.description ?? '',
               tags: (card.tags ?? []).join('，'),
               sections: { ...(card.sections ?? {}) },
-              lore: Array.isArray(card.lore) ? card.lore : [],
+              lore: (card.lore ?? []).map((entry) => ({
+                title: entry.title ?? '',
+                keys: (entry.keys ?? []).join('，'),
+                mode: entry.mode ?? 'keyword',
+                content: entry.content ?? '',
+              })),
               options: { examples: card.options?.examples ?? 'once', opening: card.options?.opening ?? 'context' },
             });
           })
           .catch((caught) => { if (alive) setError(String(caught?.message ?? caught)); });
         return () => { alive = false; };
-      }, [cardId]);
+      }, [cardId, isNew]);
 
       React.useEffect(() => {
         if (draft === null) return undefined;
@@ -685,7 +825,10 @@ window.__ModuleLoader__.load({
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ card: { name: draft.name, sections: draft.sections, lore: draft.lore, options: draft.options } }),
+            body: JSON.stringify({
+              card: { name: draft.name, sections: draft.sections, lore: lorePayload(draft.lore), options: draft.options },
+              userText: simulate,
+            }),
           })
             .then(async (response) => {
               const data = await response.json();
@@ -694,7 +837,7 @@ window.__ModuleLoader__.load({
             .catch(() => { /* preview is best-effort */ });
         }, 250);
         return () => clearTimeout(timer);
-      }, [draft]);
+      }, [draft, simulate]);
 
       if (error !== null && draft === null) {
         return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 10 } },
@@ -708,24 +851,32 @@ window.__ModuleLoader__.load({
 
       const patchDraft = (next) => setDraft({ ...draft, ...next });
       const patchSection = (key, value) => setDraft({ ...draft, sections: { ...draft.sections, [key]: value } });
+      const patchLore = (index, next) => setDraft({
+        ...draft,
+        lore: draft.lore.map((entry, at) => (at === index ? { ...entry, ...next } : entry)),
+      });
+      const addLore = () => setDraft({ ...draft, lore: [...draft.lore, { title: '', keys: '', mode: 'keyword', content: '' }] });
+      const removeLore = (index) => setDraft({ ...draft, lore: draft.lore.filter((_, at) => at !== index) });
 
       const save = () => {
         setSaving(true);
         setError(null);
-        const card = {
+        const payload = {
           name: draft.name,
           description: draft.description,
-          tags: draft.tags.split(/[,，、]/u).map((tag) => tag.trim()).filter((tag) => tag.length > 0),
+          tags: String(draft.tags).split(/[,，、]/u).map((tag) => tag.trim()).filter((tag) => tag.length > 0),
           sections: draft.sections,
+          lore: lorePayload(draft.lore),
           options: draft.options,
         };
-        void act('saveCard', { cardId, card }).then((result) => {
+        const request = isNew ? act('createCard', { card: payload }) : act('saveCard', { cardId, card: payload });
+        void request.then((result) => {
           setSaving(false);
           if (result === null) {
             setError(getSnapshot().error ?? '保存失败');
             return;
           }
-          toast('已保存');
+          toast(isNew ? '已新建人格卡' : '已保存');
           onClose(true);
         });
       };
@@ -733,7 +884,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => onClose(false) }, '← 返回'),
-          h('span', { style: { font, fontSize: 15, fontWeight: 600 } }, `编辑「${draft.name}」`),
+          h('span', { style: { font, fontSize: 15, fontWeight: 600 } }, isNew ? '新建人格' : `编辑「${draft.name}」`),
           h('div', { style: { flex: '1 1 auto' } }),
           preview !== null
             ? h('span', {
@@ -742,10 +893,10 @@ window.__ModuleLoader__.load({
                 fontSize: 11,
                 color: preview.truncated ? COLORS.warn : COLORS.faint,
               },
-            }, `注入约 ${preview.chars} 字符${preview.truncated ? '（会截断）' : ''}`)
+            }, `注入约 ${preview.chars} 字符${preview.truncated ? '（会截断）' : ''} · 设定命中 ${preview.loreSelected ?? 0}/${preview.loreTotal ?? 0}`)
             : null,
           h('button', { type: 'button', disabled: saving, style: buttonStyle('primary'), onClick: save },
-            saving ? '保存中…' : '保存')),
+            saving ? '保存中…' : isNew ? '创建' : '保存')),
 
         error !== null ? errorBox(error) : null,
 
@@ -773,6 +924,56 @@ window.__ModuleLoader__.load({
               onChange: (event) => patchSection(key, event.target.value),
               style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
             }))),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                h('span', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  `设定条目（关键词命中时才注入；共 ${draft.lore.length} 条）`),
+                h('div', { style: { flex: '1 1 auto' } }),
+                h('button', { type: 'button', style: buttonStyle('ghost'), onClick: addLore }, '＋ 添加条目')),
+              draft.lore.length === 0
+                ? h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
+                  '设定条目是可选的：常驻条目每轮注入，关键词条目只有当前用户消息命中关键词时才注入。')
+                : draft.lore.map((entry, index) => h('div', {
+                  key: index,
+                  style: {
+                    border: `1px solid ${COLORS.border}`,
+                    borderRadius: 8,
+                    padding: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    background: COLORS.layer,
+                  },
+                },
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('input', {
+                    value: entry.title,
+                    placeholder: '条目标题',
+                    onChange: (event) => patchLore(index, { title: event.target.value }),
+                    style: { ...inputStyle(), width: 'auto', flex: '1 1 160px' },
+                  }),
+                  h('select', {
+                    value: entry.mode,
+                    onChange: (event) => patchLore(index, { mode: event.target.value }),
+                    style: { ...inputStyle(), width: 'auto', flex: '0 0 116px' },
+                  },
+                  h('option', { value: 'keyword' }, '关键词命中'),
+                  h('option', { value: 'always' }, '每轮常驻'),
+                  h('option', { value: 'off' }, '关闭')),
+                  h('button', { type: 'button', style: buttonStyle('danger'), onClick: () => removeLore(index) }, '删除')),
+                h('input', {
+                  value: entry.keys,
+                  placeholder: '触发关键词，用逗号分隔（如：十年，迟到，落款）',
+                  onChange: (event) => patchLore(index, { keys: event.target.value }),
+                  style: inputStyle(),
+                }),
+                h('textarea', {
+                  value: entry.content,
+                  rows: 3,
+                  placeholder: '条目正文',
+                  onChange: (event) => patchLore(index, { content: event.target.value }),
+                  style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
+                })))),
             h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap' } },
               field('示例对话注入', h('select', {
                 value: draft.options.examples,
@@ -790,8 +991,14 @@ window.__ModuleLoader__.load({
               h('option', { value: 'context' }, '作为语气参考'),
               h('option', { value: 'off' }, '不带'))))),
 
-          h('div', { style: { flex: '1 1 300px', minWidth: 260, position: 'sticky', top: 12 } },
-            h('div', { style: { font, fontSize: 12, color: COLORS.muted, marginBottom: 6 } }, '模型实际收到的样子'),
+          h('div', { style: { flex: '1 1 300px', minWidth: 260, position: 'sticky', top: 12, display: 'flex', flexDirection: 'column', gap: 8 } },
+            h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, '模型实际收到的样子'),
+            h('input', {
+              value: simulate,
+              placeholder: '模拟一条用户消息，预览关键词命中（可留空）',
+              onChange: (event) => setSimulate(event.target.value),
+              style: inputStyle(),
+            }),
             h('pre', {
               style: {
                 font: '12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
@@ -810,8 +1017,7 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsCard(props) {
-      const { card, loginId, onEdit } = props;
-      const isLogin = loginId === card.id;
+      const { card, isLogin, busy, onEdit, onExport, onDelete } = props;
       return h('div', {
         style: {
           border: `1px solid ${isLogin ? COLORS.borderStrong : COLORS.border}`,
@@ -821,24 +1027,41 @@ window.__ModuleLoader__.load({
           display: 'flex',
           flexDirection: 'column',
           gap: 6,
-          minWidth: 190,
-          flex: '1 1 190px',
+          minWidth: 200,
+          flex: '1 1 200px',
         },
       },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
         avatarCircle(card.name, 30),
         h('span', { style: { font, fontWeight: 600, color: COLORS.text } }, card.name),
         isLogin ? smallLabel('已挂载', COLORS.success) : null),
       card.description ? h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, card.description) : null,
       h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
         (card.tags ?? []).map((tag) => smallLabel(tag)),
-        smallLabel(`用过 ${card.activations ?? 0} 次`)),
-      h('div', { style: { display: 'flex', gap: 6, marginTop: 2 } },
+        smallLabel(`用过 ${card.activations ?? 0} 次`),
+        card.loreCount > 0 ? smallLabel(`设定 ${card.loreCount} 条`, COLORS.warn) : null),
+      card.updatedAt
+        ? h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
+          `修改于 ${new Date(card.updatedAt).toLocaleString()}`)
+        : null,
+      h('div', { style: { display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' } },
         h('button', {
           type: 'button',
           style: buttonStyle('ghost'),
           onClick: () => onEdit(card.id),
-        }, '编辑')));
+        }, '编辑'),
+        h('button', {
+          type: 'button',
+          disabled: busy,
+          style: buttonStyle('ghost'),
+          onClick: () => onExport(card),
+        }, '导出'),
+        h('button', {
+          type: 'button',
+          disabled: busy,
+          style: buttonStyle('danger'),
+          onClick: () => onDelete(card),
+        }, '删除')));
     }
 
     // ---------------------------------------------------------------------

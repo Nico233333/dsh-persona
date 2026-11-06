@@ -22,6 +22,7 @@ import { parseCard, serializeCard, slugify } from './cards.js';
 
 const MAX_RAW_BYTES = 200 * 1024;
 const DEFAULT_EXAMPLES = ['once', 'always', 'off'];
+const LORE_MODES = ['keyword', 'always', 'off'];
 
 /** @param {unknown} value @param {number} fallback */
 function clampString(value, fallback = '') {
@@ -50,6 +51,69 @@ function derivePersonaName(text) {
     return line.length > 24 ? `${line.slice(0, 24)}…` : line;
   }
   return `新人格 ${new Date().toISOString().slice(0, 10)}`;
+}
+
+/**
+ * Normalize one lore entry coming from the editor or an import.
+ * @param {unknown} entry
+ * @returns {{ title: string, keys: string[], mode: string, content: string }|null}
+ */
+function normalizeLoreEntry(entry) {
+  if (entry === null || typeof entry !== 'object') return null;
+  const title = clampString(entry.title).trim();
+  const content = clampString(entry.content).trim();
+  if (title.length === 0 || content.length === 0) return null;
+  const keys = toStringArray(entry.keys).map((key) => key.trim()).filter((key) => key.length > 0).slice(0, 32);
+  const mode = LORE_MODES.includes(entry.mode) ? entry.mode : keys.length > 0 ? 'keyword' : 'always';
+  return { title, keys, mode, content };
+}
+
+/**
+ * Map a SillyTavern v2 character card (JSON, or the wrapper around it) onto our
+ * canonical fields. Returns null when the object is not card-shaped, so the
+ * caller can fall back to plain text import.
+ * @param {any} input parsed JSON.
+ * @returns {Record<string, any>|null}
+ */
+function mapSillyTavernCard(input) {
+  const data = input?.data !== undefined && input?.data !== null && typeof input.data === 'object' ? input.data : input;
+  if (data === null || typeof data !== 'object') return null;
+  const name = clampString(data.name).trim();
+  if (name.length === 0) return null;
+  const markers = ['description', 'personality', 'first_mes', 'mes_example', 'scenario', 'character_book', 'spec', 'creator_notes'];
+  const cardShaped = markers.some((key) => key in data) || markers.some((key) => key in input);
+  if (!cardShaped) return null;
+  const sections = {};
+  const identity = [];
+  if (clampString(data.description).trim().length > 0) identity.push(data.description.trim());
+  if (clampString(data.scenario).trim().length > 0) identity.push(`【场景】\n${data.scenario.trim()}`);
+  if (identity.length > 0) sections.identity = identity.join('\n\n');
+  if (clampString(data.personality).trim().length > 0) sections.personality = data.personality.trim();
+  if (clampString(data.mes_example).trim().length > 0) sections.examples = data.mes_example.trim();
+  if (clampString(data.first_mes).trim().length > 0) sections.opening = data.first_mes.trim();
+  if (clampString(data.system_prompt).trim().length > 0) sections.boundaries = data.system_prompt.trim();
+  const lore = [];
+  const book = data.character_book ?? input?.character_book;
+  const entries = Array.isArray(book?.entries) ? book.entries : [];
+  for (const entry of entries) {
+    const content = clampString(entry?.content).trim();
+    if (content.length === 0) continue;
+    const keys = toStringArray(entry.keys);
+    lore.push({
+      title: clampString(entry.name).trim() || clampString(entry.comment).trim() || keys[0] || '设定',
+      keys,
+      mode: entry.enabled === false ? 'off' : keys.length > 0 ? 'keyword' : 'always',
+      content,
+    });
+  }
+  return {
+    name: name.slice(0, 80),
+    description: clampString(data.creator_notes).trim().slice(0, 200),
+    tags: toStringArray(data.tags).slice(0, 12),
+    sections,
+    lore,
+    options: { examples: 'once', opening: 'context' },
+  };
 }
 
 export class PersonaStore {
@@ -392,6 +456,135 @@ export class PersonaStore {
   }
 
   /**
+   * Create one real card from the editor or an import.
+   * @param {{ name: string, description?: string, tags?: string[], sections?: Record<string, string>,
+   *   lore?: Array<Record<string, any>>, options?: { examples?: string, opening?: string },
+   *   source?: { type?: string, origin?: string } }} payload
+   * @returns {Record<string, any>} the created card.
+   */
+  createCard(payload) {
+    const now = new Date().toISOString();
+    const name = clampString(payload?.name).trim();
+    if (name.length === 0) throw new Error('persona: `name` is required');
+    const sections = {};
+    for (const [key, value] of Object.entries(payload?.sections ?? {})) {
+      if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
+    }
+    const lore = [];
+    for (const raw of Array.isArray(payload?.lore) ? payload.lore : []) {
+      const entry = normalizeLoreEntry(raw);
+      if (entry !== null) lore.push(entry);
+    }
+    const options = payload?.options ?? {};
+    const source = payload?.source ?? {};
+    const id = this.uniqueId(slugify(name));
+    const card = {
+      id,
+      name: name.slice(0, 80),
+      description: clampString(payload?.description).trim(),
+      tags: toStringArray(payload?.tags).map((tag) => tag.trim()).filter((tag) => tag.length > 0).slice(0, 12),
+      avatar: '',
+      enabled: true,
+      draft: false,
+      options: {
+        examples: DEFAULT_EXAMPLES.includes(options.examples) ? options.examples : 'once',
+        opening: options.opening === 'off' ? 'off' : 'context',
+      },
+      createdAt: now,
+      updatedAt: now,
+      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin) },
+      extraction: null,
+      sections,
+      lore,
+    };
+    this.writeCard(this.personasDir, card);
+    return card;
+  }
+
+  /**
+   * Delete one card. If it is the logged-in persona the login is cleared first,
+   * so no prompt keeps pointing at a removed file.
+   * @param {string} id card id.
+   * @returns {{ id: string }}
+   */
+  deleteCard(id) {
+    if (!this.hasPersona(id)) throw new Error(`卡片不存在: ${id}`);
+    if (this.state().activePersonaId === id) this.setGlobal(null);
+    try { unlinkSync(join(this.personasDir, `${id}.md`)); } catch { /* already gone */ }
+    const stats = this.stats();
+    if (Object.prototype.hasOwnProperty.call(stats, id)) {
+      delete stats[id];
+      this.writeJson(this.statsPath, stats);
+    }
+    try { unlinkSync(join(this.sourcesDir, `${id}.raw`)); } catch { /* no source */ }
+    return { id };
+  }
+
+  /**
+   * Serialize one card for download.
+   * @param {string} id card id.
+   * @returns {{ filename: string, text: string }}
+   */
+  exportText(id) {
+    const card = this.getCard(id);
+    if (card === null) throw new Error(`卡片不存在: ${id}`);
+    return { filename: `${id}.md`, text: serializeCard(card) };
+  }
+
+  /**
+   * Import one file's text as a new card. Recognizes SillyTavern v2 JSON and
+   * our own Markdown card format; anything else becomes a plain-text card whose
+   * text lands verbatim in the identity section.
+   * @param {{ text: string, filename?: string }} payload
+   * @returns {{ card: Record<string, any>, format: 'sillytavern'|'markdown'|'text' }}
+   */
+  importText(payload) {
+    const raw = clampString(payload?.text);
+    if (raw.trim().length === 0) throw new Error('导入内容为空');
+    const origin = clampString(payload?.filename).trim();
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const mapped = mapSillyTavernCard(JSON.parse(trimmed));
+        if (mapped !== null) {
+          return {
+            card: this.createCard({ ...mapped, source: { type: 'sillytavern', origin } }),
+            format: 'sillytavern',
+          };
+        }
+      } catch {
+        /* not JSON, or not a card: fall through to the text paths */
+      }
+    }
+    if (/^---\s*$/m.test(trimmed) || /^##\s+/m.test(trimmed)) {
+      const parsed = parseCard(trimmed, 'imported');
+      if (parsed.lore.length > 0 || Object.keys(parsed.sections).length > 0) {
+        const meta = parsed.meta ?? {};
+        const options = meta.options ?? {};
+        return {
+          card: this.createCard({
+            name: clampString(meta.name).trim() || parsed.id || derivePersonaName(raw),
+            description: clampString(meta.description),
+            tags: toStringArray(meta.tags),
+            sections: parsed.sections,
+            lore: parsed.lore,
+            options: { examples: options.examples, opening: options.opening },
+            source: { type: 'markdown', origin },
+          }),
+          format: 'markdown',
+        };
+      }
+    }
+    return {
+      card: this.createTextCard({
+        text: raw,
+        description: origin.length > 0 ? `从 ${origin} 导入` : '从文本导入',
+      }),
+      format: 'text',
+    };
+  }
+
+  /**
    * Promote one draft into a real card.
    * @param {string} draftId draft file stem.
    * @returns {Record<string, any>} the promoted card.
@@ -410,8 +603,8 @@ export class PersonaStore {
   /**
    * Update the editable parts of one existing card.
    * @param {string} id card id.
-   * @param {{ name?: string, description?: string, tags?: string[], sections?: Record<string, string>,
-   *   options?: { examples?: string, opening?: string } }} patch
+   * @param {{ name?: string, description?: string, tags?: string[], lore?: Array<Record<string, any>>,
+   *   sections?: Record<string, string>, options?: { examples?: string, opening?: string } }} patch
    * @returns {Record<string, any>} the reloaded card.
    */
   updateCard(id, patch) {
@@ -426,6 +619,9 @@ export class PersonaStore {
       name: clampString(patch.name).trim() || card.name,
       description: patch.description === undefined ? card.description : clampString(patch.description).trim(),
       tags: patch.tags === undefined ? card.tags : toStringArray(patch.tags),
+      lore: patch.lore === undefined
+        ? card.lore
+        : (Array.isArray(patch.lore) ? patch.lore.map(normalizeLoreEntry).filter((entry) => entry !== null) : []),
       sections,
       options: {
         examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
