@@ -16,6 +16,7 @@
  */
 import { PersonaStore } from './lib/store.js';
 import { renderPersona, selectLore } from './lib/cards.js';
+import { extractDocxText, isDocx } from './lib/docx.js';
 import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
@@ -418,6 +419,76 @@ export async function aiSplitCard(ctx, store, inspection, meta) {
 }
 
 /**
+ * Normalize ONE persona source (card fields, Markdown, Word or plain text) into
+ * a canonical card with the user's current default model. This is the quality
+ * pass every import runs through; the caller falls back to deterministic
+ * parsing only when the model is unavailable or returns unusable output.
+ * @param {any} ctx Host context.
+ * @param {PersonaStore} store persona store.
+ * @param {string} sourceText bounded source material.
+ * @param {{ filename?: string }} meta import provenance.
+ * @returns {Promise<{ ok: boolean, card?: Record<string, any>, message?: string }>}
+ */
+export async function aiNormalizeCard(ctx, store, sourceText, meta) {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型，无法用 AI 整理' };
+  }
+  const text = String(sourceText ?? '').trim();
+  if (text.length === 0) return { ok: false, message: '没有可整理的文本' };
+  const system = [
+    '你是人格卡整理器。把用户提供的原始资料（可能是酒馆卡字段、Markdown、Word 文本或一段设定）整理成一张规范人格卡，严格输出 JSON。',
+    '要求：',
+    '1. 只使用资料里的信息，不要编造；缺失字段留空字符串。',
+    '2. 把世界观/背景/规则整理进 lore（背景类用 mode=always，角色或事件类用 mode=keyword 并给触发词）。',
+    '3. 不要遗漏资料里的重要设定，也不要混入资料之外的内容。',
+    '4. 输出格式：{"name":"...","description":"一句话","tags":["..."],"identity":"身份与背景","personality":"性格与行为准则","style":"语言风格","boundaries":"禁忌与边界","opening":"开场白","lore":[{"title":"...","keys":["..."],"content":"..."}]}',
+    '5. identity 最多 1200 字，其它分节最多 600 字；lore 最多 8 条、每条最多 500 字。只输出 JSON，不要解释。',
+  ].join('\n');
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, `=== 原始资料 ===\n${text.slice(0, 26000)}\n\n=== 输出 ===\n只输出 JSON。`, 4096);
+  } catch (error) {
+    return { ok: false, message: `AI 调用失败：${String(error?.message ?? error)}` };
+  }
+  const parsed = parseJsonLoose(reply);
+  const name = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+  if (parsed === null || name.length === 0) {
+    const preview = String(reply ?? '').replace(/\s+/g, ' ').slice(0, 200);
+    return { ok: false, message: `AI 没有返回可解析的人格卡（${String(reply ?? '').length} 字符）：${preview}` };
+  }
+  const sections = {};
+  for (const key of ['identity', 'personality', 'style', 'boundaries', 'opening']) {
+    const value = parsed[key];
+    if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
+  }
+  const lore = [];
+  for (const entry of Array.isArray(parsed.lore) ? parsed.lore : []) {
+    const content = typeof entry?.content === 'string' ? entry.content.trim() : '';
+    if (content.length === 0) continue;
+    const keys = Array.isArray(entry.keys) ? entry.keys.map((key) => String(key).trim()).filter(Boolean).slice(0, 24) : [];
+    lore.push({
+      title: (typeof entry.title === 'string' && entry.title.trim().length > 0 ? entry.title.trim() : '设定').slice(0, 80),
+      keys,
+      mode: keys.length > 0 ? 'keyword' : 'always',
+      content: content.slice(0, 1200),
+    });
+  }
+  const card = store.createCard({
+    name: name.slice(0, 80),
+    description: typeof parsed.description === 'string' ? parsed.description.trim().slice(0, 200) : '',
+    tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 12) : ['AI 整理'],
+    sections,
+    lore,
+    source: { type: 'ai', origin: meta?.filename ?? '' },
+  });
+  store.appendAudit({ type: 'ai-normalize', cardId: card.id, filename: meta?.filename ?? '' });
+  return { ok: true, card };
+}
+
+/**
  * Apply one UI action. Mutations are user-only by construction: the model has
  * no tool that reaches this function, and login writes the single global state.
  * @param {{ ctx: any, store: PersonaStore, onConfigChanged?: () => void }} deps
@@ -465,6 +536,12 @@ async function applyAction(deps, body) {
             };
           }
           return { ok: false, error: 'ai-split-failed', message: split.message ?? 'AI 拆卡失败' };
+        }
+        const source = inspection !== null ? store.cardDigest(inspection) : input;
+        const normalized = await aiNormalizeCard(deps.ctx, store, source, { filename: '登录页输入' });
+        if (normalized.ok === true) {
+          store.setGlobal(normalized.card.id);
+          break;
         }
         const imported = store.importText({ text: input, filename: '登录页输入' });
         store.setGlobal(imported.card.id);
@@ -831,23 +908,52 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 413, { ok: false, error: 'body-too-large', message: '文件超过 16MB' });
         return;
       }
-      let aiInfo = null;
-      let aiWarning = null;
+      const aiEnabled = url.searchParams.get('ai') !== '0';
+      let sourceText = null;
+      let inspection = null;
       try {
-        const extracted = deps.store.extractBinaryCardText(bytes);
-        if (extracted !== null) {
-          const inspection = deps.store.inspectSillyTavern(extracted.text);
-          if (inspection !== null && inspection.groupLike && url.searchParams.get('ai') !== '0') {
-            const split = await aiSplitCard(deps.ctx, deps.store, inspection, { filename });
-            if (split.ok === true) {
-              aiInfo = { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames };
-            } else {
-              aiWarning = split.message ?? 'AI 拆卡失败';
-            }
+        if (isDocx(bytes)) {
+          sourceText = extractDocxText(bytes);
+        } else {
+          const extracted = deps.store.extractBinaryCardText(bytes);
+          if (extracted !== null) {
+            sourceText = extracted.text;
+            inspection = deps.store.inspectSillyTavern(extracted.text);
           }
         }
-      } catch {
-        /* card inspection is best-effort; fall through to the deterministic import */
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: 'parse-failed', message: String(error?.message ?? error) });
+        return;
+      }
+      let aiInfo = null;
+      let aiWarning = null;
+      if (aiEnabled && sourceText !== null) {
+        if (inspection !== null && inspection.groupLike) {
+          const split = await aiSplitCard(deps.ctx, deps.store, inspection, { filename });
+          if (split.ok === true) {
+            aiInfo = { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames };
+          } else {
+            aiWarning = split.message ?? 'AI 拆卡失败';
+          }
+        } else {
+          const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
+          const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename });
+          if (normalized.ok === true) {
+            if (url.searchParams.get('login') === '1') deps.store.setGlobal(normalized.card.id);
+            sendJson(res, 200, {
+              ...buildState(deps, undefined),
+              imported: {
+                id: normalized.card.id,
+                name: normalized.card.name,
+                format: inspection !== null ? 'ai-card' : 'ai-text',
+                png: false,
+                aiNormalized: true,
+              },
+            });
+            return;
+          }
+          aiWarning = normalized.message ?? 'AI 整理失败';
+        }
       }
       if (aiInfo !== null) {
         sendJson(res, 200, { ...buildState(deps, undefined), aiSplit: aiInfo, imported: null });
@@ -855,7 +961,11 @@ async function handleRequest(deps, req, res) {
       }
       let result;
       try {
-        result = deps.store.importBinary({ data: bytes, filename });
+        if (isDocx(bytes) && sourceText !== null) {
+          result = { ...deps.store.importText({ text: sourceText, filename }), png: false };
+        } else {
+          result = deps.store.importBinary({ data: bytes, filename });
+        }
       } catch (error) {
         sendJson(res, 400, { ok: false, error: 'import-failed', message: String(error?.message ?? error) });
         return;

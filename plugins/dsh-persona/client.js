@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
             names: Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.map((draft) => draft.name) : [],
           });
         } else {
-          if (typeof data.aiWarning === 'string') toast(`AI 拆卡失败，已普通导入：${data.aiWarning}`);
+          if (typeof data.aiWarning === 'string') toast(`AI 整理失败，已普通导入：${data.aiWarning}`);
           results.push(data.imported ?? null);
         }
       }
@@ -634,7 +634,7 @@ window.__ModuleLoader__.load({
             ref: fileRef,
             type: 'file',
             multiple: true,
-            accept: '.png,.json,.md,.markdown,.txt,image/png,application/json,text/markdown,text/plain',
+            accept: '.png,.json,.md,.markdown,.txt,.docx,image/png,application/json,text/markdown,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             style: { display: 'none' },
             onChange: (event) => {
               const files = event.target.files;
@@ -643,7 +643,7 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
-            '支持 SillyTavern PNG / JSON、本系统 Markdown、纯文本；也可以把文件拖到这里，导入后直接挂载。')),
+            '支持 SillyTavern PNG / JSON、本系统 Markdown、纯文本、Word（.docx）；也可以把文件拖到这里，导入后直接挂载。所有导入都会先过一遍 AI 整理。')),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           cards.length > 0
             ? h('span', { style: { font, fontSize: 12, color: COLORS.faint, display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
@@ -808,7 +808,8 @@ window.__ModuleLoader__.load({
             setTab('drafts');
             return;
           }
-          toast(`已导入 ${results.length} 个文件`);
+          const normalized = results.filter((item) => item?.aiNormalized === true).length;
+          toast(normalized > 0 ? `已用 AI 整理并导入 ${results.length} 个文件` : `已导入 ${results.length} 个文件`);
           setTab('cards');
         } catch (error) {
           toast(`导入失败：${String(error?.message ?? error)}`);
@@ -896,7 +897,7 @@ window.__ModuleLoader__.load({
           ref: fileInputRef,
           type: 'file',
           multiple: true,
-          accept: '.md,.markdown,.json,.txt,.png,image/png,application/json,text/plain,text/markdown',
+          accept: '.md,.markdown,.json,.txt,.png,.docx,image/png,application/json,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           style: { display: 'none' },
           onChange: (event) => { void onFilesPicked(event); },
         }),
@@ -973,7 +974,9 @@ window.__ModuleLoader__.load({
                       return null;
                     }
                     const first = results.find((item) => item !== null);
-                    toast(first ? `已导入并挂载：${first.name}` : '已导入并挂载');
+                    toast(first
+                      ? (first.aiNormalized === true ? `AI 已整理并挂载：${first.name}` : `已导入并挂载：${first.name}`)
+                      : '已导入并挂载');
                     return null;
                   } catch (error) {
                     return String(error?.message ?? error);
@@ -1004,7 +1007,7 @@ window.__ModuleLoader__.load({
               cardsToolbar,
               tagChips,
               h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt 文件直接拖到这里导入。多角色插图则把图片发到对话里，让 AI 拆分后到「草稿」页确认。'),
+                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt / .docx 拖到这里；所有导入都会先用当前默认模型整理一遍（失败才普通导入）。'),
               cards.length === 0
                 ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                   '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')

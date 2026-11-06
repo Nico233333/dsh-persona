@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
-import { renderPreviewCard, aiSplitCard } from './index.js';
+import { renderPreviewCard, aiSplitCard, aiNormalizeCard } from './index.js';
+import { extractDocxText } from './lib/docx.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
 let failures = 0;
@@ -403,6 +404,70 @@ source:
   check('ai split drafts carry world lore', splitDrafts.length === 3
     && splitDrafts.every((draft) => draft.lore.some((entry) => entry.title === '世界背景' && entry.mode === 'always')), JSON.stringify(splitDrafts.map((d) => d.name)));
   check('ai split per-character lore', splitDrafts.some((draft) => draft.lore.some((entry) => entry.title === '甲的秘密')));
+
+  // Docx text extraction (a minimal stored-ZIP fixture, no real Word package).
+  const makeStoredZip = (name, content) => {
+    const data = Buffer.from(content, 'utf8');
+    const nameBytes = Buffer.from(name, 'utf8');
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const localEntry = Buffer.concat([local, nameBytes, data]);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    const centralEntry = Buffer.concat([central, nameBytes]);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(centralEntry.length, 12);
+    eocd.writeUInt32LE(localEntry.length, 16);
+    return Buffer.concat([localEntry, centralEntry, eocd]);
+  };
+  const docxXml = '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>角色名：文档角色</w:t></w:r></w:p><w:p><w:r><w:t>第一段设定。</w:t></w:r></w:p></w:body></w:document>';
+  const docxText = extractDocxText(makeStoredZip('word/document.xml', docxXml));
+  check('docx text extraction', docxText.includes('角色名：文档角色') && docxText.includes('第一段设定。'), docxText.slice(0, 80));
+
+  // Every import goes through the AI normalizer first.
+  const normalizedJson = JSON.stringify({
+    name: '文档整理角色',
+    description: 'AI 整理的描述',
+    tags: ['docx'],
+    identity: '身份背景。',
+    personality: '性格。',
+    style: '风格。',
+    boundaries: '边界。',
+    opening: '开场。',
+    lore: [{ title: '世界背景', keys: [], content: '背景。' }, { title: '秘密', keys: ['秘密'], content: '秘密内容。' }],
+  });
+  const normalizeCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) };
+      if (name === 'llm') {
+        return {
+          async *stream() {
+            yield { type: 'text-delta', index: 0, text: normalizedJson };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const normalized = await aiNormalizeCard(normalizeCtx, store, '原始资料文本', { filename: 'doc.docx' });
+  check('ai normalize ok', normalized.ok === true && normalized.card.name === '文档整理角色', JSON.stringify(normalized).slice(0, 160));
+  check('ai normalize sections', normalized.card.sections.identity === '身份背景。' && normalized.card.sections.opening === '开场。');
+  check('ai normalize lore modes', normalized.card.lore[0].mode === 'always' && normalized.card.lore[1].mode === 'keyword', JSON.stringify(normalized.card.lore));
+  check('ai normalize persisted', store.hasPersona(normalized.card.id));
 
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({
