@@ -258,6 +258,40 @@ source:
   check('export filename', exported.filename.endsWith('.md'));
   check('export parses back', reparsed.sections.identity === '新身份。' && reparsed.lore.length === 1, JSON.stringify(reparsed.sections));
 
+  // Preferences: defaults, persistence and clamping.
+  const defaultConfig = store.config();
+  check('config defaults', defaultConfig.maxRenderedChars === 12000
+    && defaultConfig.inheritToSubagents === false && defaultConfig.audit === true, JSON.stringify(defaultConfig));
+  store.saveConfig({ maxRenderedChars: 100, inheritToSubagents: true });
+  const clampedConfig = store.config();
+  check('config clamps max chars', clampedConfig.maxRenderedChars === 2000, String(clampedConfig.maxRenderedChars));
+  check('config inherit toggle', clampedConfig.inheritToSubagents === true);
+  const bigRendered = renderPersona({ id: 'big', name: 'big', sections: { identity: '甲'.repeat(5000) }, lore: [] }, { maxChars: 2000 });
+  check('render honors maxChars', bigRendered.includes('已截断'), String(bigRendered.length));
+  store.saveConfig({ maxRenderedChars: 12000, inheritToSubagents: false });
+
+  // Audit trail records logins and card lifecycle events.
+  const auditTypes = new Set(store.readAudit(50).map((event) => event.type));
+  check('audit has login', auditTypes.has('login'));
+  check('audit has card-create', auditTypes.has('card-create'));
+  check('audit has card-save', auditTypes.has('card-save'));
+
+  // SillyTavern export round-trips through the importer's mapping.
+  const stExport = store.exportSillyTavern(promoted.id);
+  const stParsed = JSON.parse(stExport.text);
+  check('st export spec', stParsed.spec === 'chara_card_v2' && stParsed.data.name === '猫娘助手 · 改', stParsed.data?.name);
+  check('st export lore mapping', stParsed.data.character_book.entries.length === 1
+    && stParsed.data.character_book.entries[0].enabled === true, JSON.stringify(stParsed.data.character_book?.entries));
+  check('st export filename', stExport.filename.endsWith('.json'));
+
+  // Backup snapshot contains every readable card as parseable Markdown.
+  const snapshot = store.backup();
+  check('backup version', snapshot.version === 1);
+  check('backup cards', snapshot.cards.length >= 1 && snapshot.cards.every((entry) => typeof entry.text === 'string'));
+  const backupEntry = snapshot.cards.find((entry) => entry.filename === `${promoted.id}.md`);
+  const backupParsed = parseCard(backupEntry.text, promoted.id);
+  check('backup reparses', backupParsed.sections.identity === '新身份。');
+
   // Render
   const rendered = renderPersona(card, { includeExamples: true, includeOpening: true });
   check('render header', rendered.startsWith('<persona id="'));

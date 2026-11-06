@@ -309,12 +309,16 @@ export function serializeCard(card) {
 /**
  * Render the fixed `<persona>` block injected into a main session's system prompt.
  * @param {Record<string, any>} card normalized card.
- * @param {{ includeExamples?: boolean, includeOpening?: boolean, userText?: string }} options
- *   which optional sections to include, and the latest user message used to
- *   select keyword lore entries (omit to render every non-`off` entry).
+ * @param {{ includeExamples?: boolean, includeOpening?: boolean, userText?: string, maxChars?: number }} options
+ *   which optional sections to include, the latest user message used to select
+ *   keyword lore entries (omit to render every non-`off` entry), and the
+ *   rendered-size budget (clamped to 2000..60000, default {@link MAX_RENDERED_CHARS}).
  * @returns {string}
  */
 export function renderPersona(card, options = {}) {
+  const maxChars = Number.isFinite(options.maxChars)
+    ? Math.min(60000, Math.max(2000, Math.round(options.maxChars)))
+    : MAX_RENDERED_CHARS;
   const sections = card.sections ?? {};
   const parts = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
   for (const [key, title] of SECTION_TITLES) {
@@ -336,8 +340,8 @@ export function renderPersona(card, options = {}) {
   }
   parts.push('</persona>');
   let text = parts.join('\n').replace(/\n{3,}/g, '\n\n');
-  if (text.length > MAX_RENDERED_CHARS) {
-    text = `${text.slice(0, MAX_RENDERED_CHARS)}\n…（人格设定已截断）\n</persona>`;
+  if (text.length > maxChars) {
+    text = `${text.slice(0, maxChars)}\n…（人格设定已截断）\n</persona>`;
   }
   return text;
 }

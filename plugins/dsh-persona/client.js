@@ -135,6 +135,17 @@ window.__ModuleLoader__.load({
 
     const font = '13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
 
+    const EVENT_LABELS = {
+      login: '挂载',
+      logout: '卸载',
+      'card-create': '新建卡片',
+      'card-save': '保存卡片',
+      'card-delete': '删除卡片',
+      'card-import': '导入卡片',
+      'draft-promote': '草稿入库',
+      'config-save': '保存设置',
+    };
+
     function initials(name) {
       const text = String(name ?? '').trim();
       if (text.length === 0) return '人';
@@ -236,6 +247,16 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (typeof sessionId === 'string') void loadState(sessionId);
+      }, [sessionId]);
+
+      // Other windows can mount a different persona at any time; keep the chip
+      // eventually consistent without a page reload.
+      React.useEffect(() => {
+        if (typeof sessionId !== 'string') return undefined;
+        const timer = setInterval(() => {
+          if (document.visibilityState === 'visible') void loadState(sessionId);
+        }, 15000);
+        return () => clearInterval(timer);
       }, [sessionId]);
 
       const data = state.data;
@@ -430,10 +451,20 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('');
       const [tagFilter, setTagFilter] = React.useState(null);
       const [sortBy, setSortBy] = React.useState('updated');
+      const [configDraft, setConfigDraft] = React.useState(null);
       const fileInputRef = React.useRef(null);
+      const backupInputRef = React.useRef(null);
 
       React.useEffect(() => {
         void loadState(null);
+      }, []);
+
+      // Multi-window consistency: re-read global state while the page is visible.
+      React.useEffect(() => {
+        const timer = setInterval(() => {
+          if (document.visibilityState === 'visible') void loadState(null);
+        }, 5000);
+        return () => clearInterval(timer);
       }, []);
 
       const data = state.data;
@@ -499,10 +530,8 @@ window.__ModuleLoader__.load({
         });
       };
 
-      const onFilesPicked = async (event) => {
-        const files = Array.from(event.target.files ?? []);
-        event.target.value = '';
-        if (files.length === 0) return;
+      const importFileList = async (files) => {
+        if (!Array.isArray(files) || files.length === 0) return;
         const items = [];
         for (const file of files) {
           try {
@@ -518,6 +547,68 @@ window.__ModuleLoader__.load({
           toast(count > 0 ? `已导入 ${count} 张人格卡` : '导入完成');
           setTab('cards');
         }
+      };
+
+      const onFilesPicked = async (event) => {
+        const files = Array.from(event.target.files ?? []);
+        event.target.value = '';
+        await importFileList(files);
+      };
+
+      const onDropFiles = async (event) => {
+        event.preventDefault();
+        const files = Array.from(event.dataTransfer?.files ?? []);
+        await importFileList(files);
+      };
+
+      const downloadBackup = () => {
+        const link = document.createElement('a');
+        link.href = `${API}/backup`;
+        link.download = `dsh-persona-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      };
+
+      const onBackupPicked = async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          const items = Array.isArray(parsed?.cards)
+            ? parsed.cards
+              .filter((card) => card !== null && typeof card === 'object' && typeof card.text === 'string')
+              .map((card) => ({ filename: String(card.filename ?? 'backup.md'), text: card.text }))
+            : [];
+          if (items.length === 0) {
+            toast('备份里没有可导入的卡片');
+            return;
+          }
+          const result = await act('importCards', { items });
+          if (result !== null) {
+            toast(`已从备份导入 ${Array.isArray(result.imported) ? result.imported.length : 0} 张`);
+            setTab('cards');
+          }
+        } catch (error) {
+          toast(`备份解析失败：${String(error?.message ?? error)}`);
+        }
+      };
+
+      const configValue = configDraft ?? data?.config ?? { maxRenderedChars: 12000, inheritToSubagents: false, audit: true };
+
+      const saveConfig = () => {
+        void act('saveConfig', {
+          config: {
+            maxRenderedChars: Number(configValue.maxRenderedChars) || 12000,
+            inheritToSubagents: configValue.inheritToSubagents === true,
+          },
+        }).then((result) => {
+          if (result !== null) {
+            setConfigDraft(null);
+            toast('设置已保存');
+          }
+        });
       };
 
       if (editing !== null) {
@@ -586,7 +677,8 @@ window.__ModuleLoader__.load({
           },
           tabButton('login', '登录'),
           tabButton('cards', `卡片（${cards.length}）`),
-          tabButton('drafts', `草稿（${drafts.length}）`)),
+          tabButton('drafts', `草稿（${drafts.length}）`),
+          tabButton('settings', '设置')),
 
           state.error !== null ? errorBox(`读取失败：${state.error}`) : null,
 
@@ -623,9 +715,15 @@ window.__ModuleLoader__.load({
             : null,
 
           tab === 'cards'
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+            ? h('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: 12 },
+              onDragOver: (event) => event.preventDefault(),
+              onDrop: (event) => { void onDropFiles(event); },
+            },
               cardsToolbar,
               tagChips,
+              h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
+                '也可以把 .md / .json / .txt 文件直接拖到这里导入。'),
               cards.length === 0
                 ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                   '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')
@@ -658,6 +756,61 @@ window.__ModuleLoader__.load({
                     if (result !== null) toast('已删除草稿');
                   });
                 }))))
+            : null,
+
+          tab === 'settings'
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 680 } },
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '注入预算'),
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  '人格文本超过预算时按优先级截断（先砍开场白与设定条目，尽量保留身份与禁忌）。范围 2000–60000 字符。'),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('input', {
+                    type: 'number',
+                    min: 2000,
+                    max: 60000,
+                    step: 500,
+                    value: configValue.maxRenderedChars,
+                    onChange: (event) => setConfigDraft({ ...configValue, maxRenderedChars: Number(event.target.value) }),
+                    style: { ...inputStyle(), width: 140 },
+                  }),
+                  h('span', { style: { font, fontSize: 12, color: COLORS.faint } }, '字符'),
+                  h('div', { style: { flex: '1 1 auto' } }),
+                  h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: saveConfig }, '保存设置'))),
+              h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: configValue.inheritToSubagents === true,
+                  onChange: (event) => setConfigDraft({ ...configValue, inheritToSubagents: event.target.checked }),
+                }),
+                '子会话（subagent / teammate）也继承当前挂载人格'),
+              h('div', { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '备份与恢复'),
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  '导出为单个 JSON（包含全部卡片）；恢复时逐张导入为新卡，不覆盖现有卡片。'),
+                h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 } },
+                  h('button', { type: 'button', style: buttonStyle(), onClick: downloadBackup }, '导出备份'),
+                  h('button', { type: 'button', style: buttonStyle(), onClick: () => backupInputRef.current?.click() }, '从备份恢复'),
+                  h('input', {
+                    ref: backupInputRef,
+                    type: 'file',
+                    accept: '.json,application/json',
+                    style: { display: 'none' },
+                    onChange: (event) => { void onBackupPicked(event); },
+                  }))),
+              h('div', { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '最近活动'),
+                (Array.isArray(data?.recent) && data.recent.length > 0
+                  ? data.recent.map((event, index) => h('div', {
+                    key: index,
+                    style: { font, fontSize: 11, color: COLORS.muted, display: 'flex', gap: 8, flexWrap: 'wrap' },
+                  },
+                  h('span', { style: { color: COLORS.faint } }, event.at ? new Date(event.at).toLocaleString() : ''),
+                  h('span', {}, EVENT_LABELS[event.type] ?? event.type),
+                  event.cardId ? h('span', { style: { color: COLORS.faint } }, event.cardId) : null))
+                  : h('div', { style: { font, fontSize: 12, color: COLORS.faint } }, '还没有活动记录。'))),
+              h('div', { style: { font, fontSize: 11, color: COLORS.faint, lineHeight: 1.7 } },
+                '数据目录：~/.dsh-persona/（state.json、config.json、personas/、drafts/、audit.jsonl）。'))
             : null,
           ));
     }
@@ -989,7 +1142,25 @@ window.__ModuleLoader__.load({
                 style: inputStyle(),
               },
               h('option', { value: 'context' }, '作为语气参考'),
-              h('option', { value: 'off' }, '不带'))))),
+              h('option', { value: 'off' }, '不带'))),
+              h('div', { style: { display: 'flex', alignItems: 'flex-end' } },
+                h('button', {
+                  type: 'button',
+                  style: buttonStyle('ghost'),
+                  onClick: async () => {
+                    const text = String(draft.sections.opening ?? '').trim();
+                    if (text.length === 0) {
+                      setError('这张卡还没有开场白');
+                      return;
+                    }
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      toast('开场白已复制，粘贴到对话里就能用');
+                    } catch {
+                      setError('复制失败：浏览器不允许写剪贴板');
+                    }
+                  },
+                }, '复制开场白')))),
 
           h('div', { style: { flex: '1 1 300px', minWidth: 260, position: 'sticky', top: 12, display: 'flex', flexDirection: 'column', gap: 8 } },
             h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, '模型实际收到的样子'),

@@ -184,6 +184,8 @@ function buildState(deps, sessionId) {
       }
       : null,
     loginAt: state.updatedAt,
+    config: store.config(),
+    recent: store.readAudit(20),
     cards: cards.map((card) => cardSummary(card, stats)),
     drafts: store.listDrafts().filter((draft) => draft.broken !== true).map(draftSummary),
   };
@@ -296,6 +298,12 @@ function applyAction(deps, body) {
       resultExtra = { imported, failures };
       break;
     }
+    case 'saveConfig': {
+      const next = store.saveConfig(body.config ?? {});
+      deps.onConfigChanged?.();
+      resultExtra = { config: next };
+      break;
+    }
     case 'deleteDraft': {
       if (cardId === undefined) return { ok: false, error: 'draft-id-required' };
       store.deleteDraft(cardId);
@@ -380,8 +388,9 @@ function normalizeCardInput(input) {
  * the model would receive without writing to disk.
  * @param {Record<string, any>} input editor state.
  * @param {string} [userText] optional simulated user message for keyword lore.
+ * @param {number} [maxChars] rendered-size budget from the live config.
  */
-export function renderPreviewCard(input, userText) {
+export function renderPreviewCard(input, userText, maxChars) {
   const sections = {};
   for (const key of SECTION_KEYS) {
     const value = input?.sections?.[key];
@@ -414,6 +423,7 @@ export function renderPreviewCard(input, userText) {
     includeExamples: options.examples !== 'off',
     includeOpening: options.opening !== 'off',
     userText: simulated,
+    maxChars,
   });
   return {
     text,
@@ -459,6 +469,7 @@ async function handleRequest(deps, req, res) {
       const text = renderPersona(card, {
         includeExamples: card.options?.examples !== 'off',
         includeOpening: card.options?.opening !== 'off',
+        maxChars: deps.store.config().maxRenderedChars,
       });
       sendJson(res, 200, { ok: true, text, effective });
       return;
@@ -477,6 +488,7 @@ async function handleRequest(deps, req, res) {
       const text = renderPersona(card, {
         includeExamples: card.options?.examples !== 'off',
         includeOpening: card.options?.opening !== 'off',
+        maxChars: deps.store.config().maxRenderedChars,
       });
       sendJson(res, 200, {
         ok: true,
@@ -498,7 +510,27 @@ async function handleRequest(deps, req, res) {
         return null;
       });
       if (body === null) return;
-      sendJson(res, 200, { ok: true, ...renderPreviewCard(body.card, typeof body.userText === 'string' ? body.userText : undefined) });
+      sendJson(res, 200, {
+        ok: true,
+        ...renderPreviewCard(
+          body.card,
+          typeof body.userText === 'string' ? body.userText : undefined,
+          deps.store.config().maxRenderedChars,
+        ),
+      });
+      return;
+    }
+    if (rest === '/backup' || rest === '/backup/') {
+      const snapshot = deps.store.backup();
+      const body = Buffer.from(`${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Content-Disposition': `attachment; filename="dsh-persona-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(body);
       return;
     }
     if (rest === '/export' || rest === '/export/') {
@@ -507,13 +539,14 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
         return;
       }
+      const format = url.searchParams.get('format') === 'json' ? 'json' : 'markdown';
       try {
-        const { filename, text } = deps.store.exportText(id);
-        const body = Buffer.from(text, 'utf8');
+        const exported = format === 'json' ? deps.store.exportSillyTavern(id) : deps.store.exportText(id);
+        const body = Buffer.from(exported.text, 'utf8');
         res.writeHead(200, {
-          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Type': format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8',
           'Content-Length': body.length,
-          'Content-Disposition': `attachment; filename="${id}.md"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Disposition': `attachment; filename="${exported.filename}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         });
@@ -583,7 +616,7 @@ async function handleRequest(deps, req, res) {
         }
         items.push(item);
       }
-      sendJson(res, 200, { ok: true, build: BUILD_AT, store: deps.store.root, agents: items });
+      sendJson(res, 200, { ok: true, build: BUILD_AT, store: deps.store.root, config: deps.store.config(), agents: items });
       return;
     }
     sendJson(res, 404, { ok: false, error: 'not-found' });
@@ -639,7 +672,18 @@ export function apply(ctx) {
       includeExamples: examplesMode === 'always' || (examplesMode === 'once' && firstSighting),
       includeOpening: (card.options?.opening ?? 'context') !== 'off',
       userText: lastUserText.get(sessionId),
+      maxChars: store.config().maxRenderedChars,
     });
+  }
+
+  /**
+   * Whether one agent receives the mounted persona: main sessions always do;
+   * subagent / teammate sessions only when the preference says so.
+   * @param {any} agent
+   * @returns {boolean}
+   */
+  function shouldInherit(agent) {
+    return isMainSession(agent) || store.config().inheritToSubagents === true;
   }
 
   /**
@@ -650,7 +694,7 @@ export function apply(ctx) {
   function attachAgent(agent) {
     if (agent === undefined || agent === null || agent.ctx === undefined) return false;
     if (agentDisposers.has(agent.id)) return true;
-    if (!isMainSession(agent)) return false;
+    if (!shouldInherit(agent)) return false;
     try {
       const dispose = agent.ctx.effect(() => {
         const sectionDispose = agent.ctx.systemPrompt.section({
@@ -690,6 +734,33 @@ export function apply(ctx) {
     }
   }
 
+  /**
+   * Re-evaluate attachment for every live agent after the inherit preference
+   * changes, so toggling it takes effect without a restart.
+   */
+  function syncAgents() {
+    let agents = [];
+    try {
+      agents = ctx.get('agents')?.list?.() ?? [];
+    } catch {
+      agents = [];
+    }
+    for (const agent of agents) {
+      const eligible = shouldInherit(agent);
+      const attached = agentDisposers.has(agent.id);
+      if (eligible && !attached) {
+        attachAgent(agent);
+        continue;
+      }
+      if (!eligible && attached) {
+        const dispose = agentDisposers.get(agent.id);
+        try { dispose?.(); } catch { /* already disposed */ }
+        agentDisposers.delete(agent.id);
+        lastUserText.delete(agent.id);
+      }
+    }
+  }
+
   // Register the persona prompt section on every main session. The text is a
   // function, so a switch takes effect at the next assembly without a restart.
   ctx.on('agent/created', (payload) => {
@@ -699,8 +770,7 @@ export function apply(ctx) {
   // A profile reload or plugin HMR re-mounts apply() beside live agents; attach
   // to them too, so an already-open session picks the persona up immediately.
   try {
-    const liveAgents = ctx.get('agents')?.list?.() ?? [];
-    for (const agent of liveAgents) attachAgent(agent);
+    syncAgents();
   } catch (error) {
     logger.warn?.(`dsh-persona: could not attach to live agents: ${String(error?.message ?? error)}`);
   }
@@ -746,6 +816,7 @@ export function apply(ctx) {
                 logger,
                 isAttached: (id) => agentDisposers.has(id),
                 userText: (id) => lastUserText.get(id),
+                onConfigChanged: () => syncAgents(),
               }, req, res).catch((error) => {
                 logger.warn?.(`dsh-persona: request handling failed: ${String(error?.message ?? error)}`);
                 try { res.destroy(); } catch { /* response already closed */ }

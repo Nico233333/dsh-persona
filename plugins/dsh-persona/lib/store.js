@@ -15,7 +15,7 @@
  * All methods are synchronous: the files are small, and the prompt section
  * needs a synchronous read on every assembly.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { parseCard, serializeCard, slugify } from './cards.js';
@@ -146,6 +146,127 @@ export class PersonaStore {
     } catch {
       /* unreadable legacy file is harmless: it is never consulted again */
     }
+  }
+
+  /**
+   * Read the plugin preferences, clamping anything hand-edited out of range.
+   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean }}
+   */
+  config() {
+    const raw = this.readJson(join(this.root, 'config.json'), {});
+    const configured = Number.isFinite(raw.maxRenderedChars) ? Number(raw.maxRenderedChars) : 12000;
+    return {
+      maxRenderedChars: Math.min(60000, Math.max(2000, Math.round(configured))),
+      inheritToSubagents: raw.inheritToSubagents === true,
+      audit: raw.audit !== false,
+    };
+  }
+
+  /**
+   * Persist plugin preferences.
+   * @param {{ maxRenderedChars?: number, inheritToSubagents?: boolean, audit?: boolean }} patch
+   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean }}
+   */
+  saveConfig(patch) {
+    const current = this.config();
+    const next = {
+      maxRenderedChars: Number.isFinite(patch?.maxRenderedChars)
+        ? Math.min(60000, Math.max(2000, Math.round(patch.maxRenderedChars)))
+        : current.maxRenderedChars,
+      inheritToSubagents: typeof patch?.inheritToSubagents === 'boolean' ? patch.inheritToSubagents : current.inheritToSubagents,
+      audit: typeof patch?.audit === 'boolean' ? patch.audit : current.audit,
+    };
+    this.writeJson(join(this.root, 'config.json'), next);
+    this.appendAudit({ type: 'config-save', config: next });
+    return next;
+  }
+
+  /**
+   * Append one JSON-lines audit record. Best-effort: audit failures never
+   * disturb the action that produced them.
+   * @param {{ type: string, [key: string]: unknown }} event
+   */
+  appendAudit(event) {
+    if (this.config().audit === false) return;
+    try {
+      appendFileSync(join(this.root, 'audit.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`, 'utf8');
+    } catch {
+      /* audit is best-effort */
+    }
+  }
+
+  /**
+   * Read the newest audit records.
+   * @param {number} [limit]
+   * @returns {Array<Record<string, any>>} newest first.
+   */
+  readAudit(limit = 20) {
+    try {
+      const lines = readFileSync(join(this.root, 'audit.jsonl'), 'utf8')
+        .split('\n')
+        .filter((line) => line.trim().length > 0)
+        .slice(-Math.max(1, Math.min(200, limit)));
+      const out = [];
+      for (const line of lines) {
+        try { out.push(JSON.parse(line)); } catch { /* skip malformed line */ }
+      }
+      return out.reverse();
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Export one card as a SillyTavern v2 character card for sharing.
+   * @param {string} id card id.
+   * @returns {{ filename: string, text: string }}
+   */
+  exportSillyTavern(id) {
+    const card = this.getCard(id);
+    if (card === null) throw new Error(`卡片不存在: ${id}`);
+    const sections = card.sections ?? {};
+    const payload = {
+      spec: 'chara_card_v2',
+      spec_version: '2.0',
+      data: {
+        name: card.name,
+        description: sections.identity ?? '',
+        personality: sections.personality ?? '',
+        scenario: '',
+        first_mes: sections.opening ?? '',
+        mes_example: sections.examples ?? '',
+        creator_notes: card.description ?? '',
+        system_prompt: sections.boundaries ?? '',
+        post_history_instructions: '',
+        tags: card.tags ?? [],
+        creator: 'dsh-persona',
+        character_version: '1.0',
+        character_book: {
+          name: `${card.name} 的设定`,
+          entries: (card.lore ?? []).map((entry, index) => ({
+            id: index,
+            name: entry.title,
+            keys: entry.keys ?? [],
+            content: entry.content,
+            enabled: entry.mode !== 'off',
+            insertion_order: index,
+            case_sensitive: false,
+          })),
+        },
+      },
+    };
+    return { filename: `${card.id}.json`, text: `${JSON.stringify(payload, null, 2)}\n` };
+  }
+
+  /**
+   * Snapshot every card as Markdown files, for one-file backup/restore.
+   * @returns {{ version: number, exportedAt: string, cards: Array<{ filename: string, text: string }> }}
+   */
+  backup() {
+    const cards = this.listCards()
+      .filter((card) => card.broken !== true)
+      .map((card) => ({ filename: `${card.id}.md`, text: serializeCard(card) }));
+    return { version: 1, exportedAt: new Date().toISOString(), cards };
   }
 
   /** Create the directory skeleton; safe to call repeatedly. */
@@ -319,7 +440,12 @@ export class PersonaStore {
   /** @param {string|null} cardId */
   setGlobal(cardId) {
     this.writeJson(this.statePath, { activePersonaId: cardId, updatedAt: new Date().toISOString() });
-    if (typeof cardId === 'string' && cardId.length > 0) this.bumpStat(cardId);
+    if (typeof cardId === 'string' && cardId.length > 0) {
+      this.bumpStat(cardId);
+      this.appendAudit({ type: 'login', cardId });
+    } else {
+      this.appendAudit({ type: 'logout' });
+    }
   }
 
   /** @param {string} base @returns {string} an id unused by both personas and drafts. */
@@ -498,6 +624,7 @@ export class PersonaStore {
       lore,
     };
     this.writeCard(this.personasDir, card);
+    this.appendAudit({ type: 'card-create', cardId: card.id, name: card.name });
     return card;
   }
 
@@ -517,6 +644,7 @@ export class PersonaStore {
       this.writeJson(this.statsPath, stats);
     }
     try { unlinkSync(join(this.sourcesDir, `${id}.raw`)); } catch { /* no source */ }
+    this.appendAudit({ type: 'card-delete', cardId: id });
     return { id };
   }
 
@@ -547,10 +675,9 @@ export class PersonaStore {
       try {
         const mapped = mapSillyTavernCard(JSON.parse(trimmed));
         if (mapped !== null) {
-          return {
-            card: this.createCard({ ...mapped, source: { type: 'sillytavern', origin } }),
-            format: 'sillytavern',
-          };
+          const card = this.createCard({ ...mapped, source: { type: 'sillytavern', origin } });
+          this.appendAudit({ type: 'card-import', cardId: card.id, format: 'sillytavern', filename: origin });
+          return { card, format: 'sillytavern' };
         }
       } catch {
         /* not JSON, or not a card: fall through to the text paths */
@@ -561,27 +688,25 @@ export class PersonaStore {
       if (parsed.lore.length > 0 || Object.keys(parsed.sections).length > 0) {
         const meta = parsed.meta ?? {};
         const options = meta.options ?? {};
-        return {
-          card: this.createCard({
-            name: clampString(meta.name).trim() || parsed.id || derivePersonaName(raw),
-            description: clampString(meta.description),
-            tags: toStringArray(meta.tags),
-            sections: parsed.sections,
-            lore: parsed.lore,
-            options: { examples: options.examples, opening: options.opening },
-            source: { type: 'markdown', origin },
-          }),
-          format: 'markdown',
-        };
+        const card = this.createCard({
+          name: clampString(meta.name).trim() || parsed.id || derivePersonaName(raw),
+          description: clampString(meta.description),
+          tags: toStringArray(meta.tags),
+          sections: parsed.sections,
+          lore: parsed.lore,
+          options: { examples: options.examples, opening: options.opening },
+          source: { type: 'markdown', origin },
+        });
+        this.appendAudit({ type: 'card-import', cardId: card.id, format: 'markdown', filename: origin });
+        return { card, format: 'markdown' };
       }
     }
-    return {
-      card: this.createTextCard({
-        text: raw,
-        description: origin.length > 0 ? `从 ${origin} 导入` : '从文本导入',
-      }),
-      format: 'text',
-    };
+    const textCard = this.createTextCard({
+      text: raw,
+      description: origin.length > 0 ? `从 ${origin} 导入` : '从文本导入',
+    });
+    this.appendAudit({ type: 'card-import', cardId: textCard.id, format: 'text', filename: origin });
+    return { card: textCard, format: 'text' };
   }
 
   /**
@@ -597,6 +722,7 @@ export class PersonaStore {
     card.updatedAt = new Date().toISOString();
     this.writeCard(this.personasDir, card);
     try { unlinkSync(join(this.draftsDir, `${draftId}.md`)); } catch { /* already gone */ }
+    this.appendAudit({ type: 'draft-promote', cardId: card.id });
     return card;
   }
 
@@ -630,6 +756,7 @@ export class PersonaStore {
       updatedAt: new Date().toISOString(),
     };
     this.writeCard(this.personasDir, next);
+    this.appendAudit({ type: 'card-save', cardId: id });
     return this.getCard(id);
   }
 

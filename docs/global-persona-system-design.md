@@ -1,10 +1,10 @@
 # 全局人格系统 · 设计文档
 
-> 版本：v0.4（草案，P0 已实现）
-> 日期：2026-11-04
+> 版本：v1.0（目标版本，P0–P2 关键项已实现）
+> 日期：2026-11-06
 > 依据：五轮 QA 决策（见附录 A）
-> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"（见附录 C）；v0.4 确认 preset 不覆盖并记录 P0 实现验证（见附录 D）；v0.4.1 记录启动期闪退事故与插件加固
-> 状态：P0 已安装并验证，待用户验收
+> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"；v0.4 确认 preset 不覆盖并记录 P0 验证；v0.5–v0.8 单点登录、编辑器、入口收敛、关键词设定与卡片管理；v1.0 收口偏好设置/备份恢复/审计/多窗口同步/SillyTavern 导出
+> 状态：目标版本已实现并安装验证
 
 ---
 
@@ -844,6 +844,34 @@ persona_save_draft({
 
 1. Host 重载后：`/export`、`createCard / deleteCard / importCards` 可用；诊断的 `loreSelected` 随用户消息变化。
 2. 刷新页面后：卡片库工具栏、新建/导入/导出/删除、编辑器的设定条目与模拟预览均正常。
+
+## 附录 G. v1.0 目标版本（2026-11-06）
+
+在 v0.8 基础上补齐剩余 P1 与关键 P2，目标版本收口。
+
+### 偏好配置（config.json）
+
+- `GET /state` 与 `/diagnostics` 返回 `config`：`maxRenderedChars`（2000–60000，默认 12000）、`inheritToSubagents`（默认 false）、`audit`（默认 true）。
+- 动作 `saveConfig` 写 `~/.dsh-persona/config.json`，并按新的继承开关即时对 live agent 增删人格段（`syncAgents`），无需重启会话。
+- 注入预算统一由 `renderPersona({ maxChars })` 执行；编辑预览、`/card`、`/prompt` 与真实注入共用同一个预算值。
+
+### 卡片分享与备份
+
+- `GET /export?id=&format=markdown|json`：Markdown 卡或 SillyTavern v2 角色卡。
+- `GET /backup`：全部卡片的单文件 JSON 快照；「设置」页可导出备份，并从备份逐张导入为新卡（不覆盖既有卡）。
+- 卡片库支持把 `.md / .json / .txt` 文件直接拖入页面导入。
+
+### 一致性与会话外体验
+
+- 人格页每 5s、状态片每 15s 在页面可见时静默刷新，多窗口/多标签切换人格后各处最终一致。
+- 「设置」页新增：注入预算、子代理继承开关、备份/恢复、最近活动（读 `audit.jsonl`）、数据目录说明。
+- 编辑器提供「复制开场白」，方便直接在对话里使用。
+- 审计事件：login / logout / card-create / card-save / card-delete / card-import / draft-promote / config-save。
+
+### 版本与回归
+
+- 插件 `package.json` 版本 **1.0.0**；设计文档标记 v1.0（目标版本）。
+- `node test-smoke.mjs` 覆盖：格式解析、登录/卸载、草稿、导入（ST/MD/TXT）、导出（MD / ST JSON）、备份恢复、配置钳制、审计、关键词设定、预览；全部通过。
 
 
 
