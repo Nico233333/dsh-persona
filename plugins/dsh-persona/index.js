@@ -16,7 +16,7 @@
  */
 import { PersonaStore } from './lib/store.js';
 import { renderPersona, selectLore } from './lib/cards.js';
-import { extractDocxText, isDocx } from './lib/docx.js';
+import { extractDocument } from './lib/ingest.js';
 import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
@@ -489,6 +489,70 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
 }
 
 /**
+ * Import one already-classified upload. Group cards split into drafts; every
+ * other kind is normalized by the current model first, with a deterministic
+ * fallback only when the model is unavailable or its output is unusable.
+ * @param {{ ctx: any, store: PersonaStore }} deps
+ * @param {ReturnType<typeof extractDocument>} extraction
+ * @param {string} filename
+ * @param {{ aiEnabled?: boolean, login?: boolean }} options
+ */
+async function importOne(deps, extraction, filename, options) {
+  const aiEnabled = options?.aiEnabled !== false;
+  const login = options?.login === true;
+  const isPng = extraction.kind === 'png';
+  const sourceText = isPng ? extraction.text : extraction.text ?? null;
+  if (isPng && sourceText === null) {
+    return {
+      status: 400,
+      error: 'import-failed',
+      message: '这张图片里没有角色卡数据（SillyTavern 导出的角色卡 PNG）；纯插画请发到对话里，用 persona_split_image 拆分。',
+    };
+  }
+  let inspection = null;
+  if (sourceText !== null) inspection = deps.store.inspectSillyTavern(sourceText);
+  let aiWarning = null;
+  if (aiEnabled && sourceText !== null) {
+    if (inspection !== null && inspection.groupLike) {
+      const split = await aiSplitCard(deps.ctx, deps.store, inspection, { filename });
+      if (split.ok === true) {
+        return { aiSplit: { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames } };
+      }
+      aiWarning = split.message ?? 'AI 拆卡失败';
+    } else {
+      const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
+      const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename });
+      if (normalized.ok === true) {
+        if (login) deps.store.setGlobal(normalized.card.id);
+        return {
+          imported: {
+            id: normalized.card.id,
+            name: normalized.card.name,
+            format: inspection !== null ? 'ai-card' : 'ai-text',
+            png: false,
+            aiNormalized: true,
+          },
+        };
+      }
+      aiWarning = normalized.message ?? 'AI 整理失败';
+    }
+  }
+  let result;
+  try {
+    result = isPng
+      ? deps.store.importBinary({ data: extraction.bytes, filename })
+      : deps.store.importText({ text: sourceText, filename });
+  } catch (error) {
+    return { status: 400, error: 'import-failed', message: String(error?.message ?? error) };
+  }
+  if (login) deps.store.setGlobal(result.card.id);
+  return {
+    imported: { id: result.card.id, name: result.card.name, format: result.format, png: result.png === true },
+    ...(aiWarning === null ? {} : { aiWarning }),
+  };
+}
+
+/**
  * Apply one UI action. Mutations are user-only by construction: the model has
  * no tool that reaches this function, and login writes the single global state.
  * @param {{ ctx: any, store: PersonaStore, onConfigChanged?: () => void }} deps
@@ -909,78 +973,44 @@ async function handleRequest(deps, req, res) {
         return;
       }
       const aiEnabled = url.searchParams.get('ai') !== '0';
-      let sourceText = null;
-      let inspection = null;
+      const login = url.searchParams.get('login') === '1';
+      let extraction;
       try {
-        if (isDocx(bytes)) {
-          sourceText = extractDocxText(bytes);
-        } else {
-          const extracted = deps.store.extractBinaryCardText(bytes);
-          if (extracted !== null) {
-            sourceText = extracted.text;
-            inspection = deps.store.inspectSillyTavern(extracted.text);
-          }
-        }
+        extraction = extractDocument(bytes);
       } catch (error) {
         sendJson(res, 400, { ok: false, error: 'parse-failed', message: String(error?.message ?? error) });
         return;
       }
-      let aiInfo = null;
-      let aiWarning = null;
-      if (aiEnabled && sourceText !== null) {
-        if (inspection !== null && inspection.groupLike) {
-          const split = await aiSplitCard(deps.ctx, deps.store, inspection, { filename });
-          if (split.ok === true) {
-            aiInfo = { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames };
-          } else {
-            aiWarning = split.message ?? 'AI 拆卡失败';
-          }
-        } else {
-          const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
-          const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename });
-          if (normalized.ok === true) {
-            if (url.searchParams.get('login') === '1') deps.store.setGlobal(normalized.card.id);
-            sendJson(res, 200, {
-              ...buildState(deps, undefined),
-              imported: {
-                id: normalized.card.id,
-                name: normalized.card.name,
-                format: inspection !== null ? 'ai-card' : 'ai-text',
-                png: false,
-                aiNormalized: true,
-              },
-            });
-            return;
-          }
-          aiWarning = normalized.message ?? 'AI 整理失败';
-        }
-      }
-      if (aiInfo !== null) {
-        sendJson(res, 200, { ...buildState(deps, undefined), aiSplit: aiInfo, imported: null });
+      if (extraction.kind === 'unsupported') {
+        sendJson(res, 400, { ok: false, error: 'unsupported-format', message: extraction.reason });
         return;
       }
-      let result;
-      try {
-        if (isDocx(bytes) && sourceText !== null) {
-          result = { ...deps.store.importText({ text: sourceText, filename }), png: false };
-        } else {
-          result = deps.store.importBinary({ data: bytes, filename });
+      if (extraction.kind === 'bundle') {
+        const importedMany = [];
+        const files = extraction.files.slice(0, 12);
+        for (const [index, file] of files.entries()) {
+          let nested;
+          try {
+            nested = extractDocument(file.data);
+          } catch {
+            continue;
+          }
+          if (nested.kind === 'bundle' || nested.kind === 'unsupported') continue;
+          const outcome = await importOne(deps, nested, file.name, { aiEnabled, login: login && index === 0 });
+          if (outcome.imported !== undefined) importedMany.push(outcome.imported);
+          else if (outcome.aiSplit !== undefined) {
+            importedMany.push({ name: `${outcome.aiSplit.drafts.length} 个角色草稿`, aiSplit: true, count: outcome.aiSplit.drafts.length });
+          }
         }
-      } catch (error) {
-        sendJson(res, 400, { ok: false, error: 'import-failed', message: String(error?.message ?? error) });
+        sendJson(res, 200, { ...buildState(deps, undefined), importedMany });
         return;
       }
-      if (url.searchParams.get('login') === '1') deps.store.setGlobal(result.card.id);
-      sendJson(res, 200, {
-        ...buildState(deps, undefined),
-        imported: {
-          id: result.card.id,
-          name: result.card.name,
-          format: result.format,
-          png: result.png === true,
-        },
-        ...(aiWarning === null ? {} : { aiWarning }),
-      });
+      const outcome = await importOne(deps, extraction, filename, { aiEnabled, login });
+      if (outcome.status !== undefined) {
+        sendJson(res, outcome.status, { ok: false, error: outcome.error, message: outcome.message });
+        return;
+      }
+      sendJson(res, 200, { ...buildState(deps, undefined), ...outcome });
       return;
     }
     if (rest === '/action' || rest === '/action/') {

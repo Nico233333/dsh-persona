@@ -156,6 +156,8 @@ window.__ModuleLoader__.load({
             count: Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.length : 0,
             names: Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.map((draft) => draft.name) : [],
           });
+        } else if (Array.isArray(data.importedMany)) {
+          results.push(...data.importedMany);
         } else {
           if (typeof data.aiWarning === 'string') toast(`AI 整理失败，已普通导入：${data.aiWarning}`);
           results.push(data.imported ?? null);
@@ -634,7 +636,6 @@ window.__ModuleLoader__.load({
             ref: fileRef,
             type: 'file',
             multiple: true,
-            accept: '.png,.json,.md,.markdown,.txt,.docx,image/png,application/json,text/markdown,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             style: { display: 'none' },
             onChange: (event) => {
               const files = event.target.files;
@@ -643,7 +644,7 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
-            '支持 SillyTavern PNG / JSON、本系统 Markdown、纯文本、Word（.docx）；也可以把文件拖到这里，导入后直接挂载。所有导入都会先过一遍 AI 整理。')),
+            '按内容识别：文本、Markdown、JSON、酒馆卡 PNG、Word、ODT、EPUB、PDF、HTML、RTF、ZIP 包都可以；导入后会先过一遍 AI 整理，再挂载。')),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           cards.length > 0
             ? h('span', { style: { font, fontSize: 12, color: COLORS.faint, display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
@@ -897,7 +898,6 @@ window.__ModuleLoader__.load({
           ref: fileInputRef,
           type: 'file',
           multiple: true,
-          accept: '.md,.markdown,.json,.txt,.png,.docx,image/png,application/json,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           style: { display: 'none' },
           onChange: (event) => { void onFilesPicked(event); },
         }),
@@ -1007,7 +1007,7 @@ window.__ModuleLoader__.load({
               cardsToolbar,
               tagChips,
               h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt / .docx 拖到这里；所有导入都会先用当前默认模型整理一遍（失败才普通导入）。'),
+                '按内容识别格式，不挑扩展名：文本 / Markdown / JSON / 酒馆卡 PNG / Word / ODT / EPUB / PDF / HTML / RTF，甚至整包 ZIP 都能直接拖进来；所有内容都会先用当前默认模型整理。'),
               cards.length === 0
                 ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                   '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')

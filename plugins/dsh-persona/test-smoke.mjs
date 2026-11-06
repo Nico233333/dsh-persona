@@ -6,6 +6,7 @@ import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
 import { renderPreviewCard, aiSplitCard, aiNormalizeCard } from './index.js';
 import { extractDocxText } from './lib/docx.js';
+import { extractDocument } from './lib/ingest.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
 let failures = 0;
@@ -437,6 +438,62 @@ source:
   const docxXml = '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>角色名：文档角色</w:t></w:r></w:p><w:p><w:r><w:t>第一段设定。</w:t></w:r></w:p></w:body></w:document>';
   const docxText = extractDocxText(makeStoredZip('word/document.xml', docxXml));
   check('docx text extraction', docxText.includes('角色名：文档角色') && docxText.includes('第一段设定。'), docxText.slice(0, 80));
+
+  // Content-driven sniffing: the same upload may be HTML, RTF, PDF, ODT, EPUB or
+  // a ZIP bundle of cards; none of these depend on the file extension.
+  const makeZipStored = (files) => {
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const [name, content] of files) {
+      const data = Buffer.from(content, 'utf8');
+      const nameBytes = Buffer.from(name, 'utf8');
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(data.length, 22);
+      local.writeUInt16LE(nameBytes.length, 26);
+      const localEntry = Buffer.concat([local, nameBytes, data]);
+      const central = Buffer.alloc(46);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt32LE(data.length, 20);
+      central.writeUInt32LE(data.length, 24);
+      central.writeUInt16LE(nameBytes.length, 28);
+      central.writeUInt32LE(offset, 42);
+      centrals.push(Buffer.concat([central, nameBytes]));
+      locals.push(localEntry);
+      offset += localEntry.length;
+    }
+    const centralDir = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, centralDir, eocd]);
+  };
+  check('html extraction', extractDocument(Buffer.from('<!doctype html><html><body><p>H5 角色</p></body></html>')).text.includes('H5 角色'));
+  check('rtf extraction', extractDocument(Buffer.from('{\\rtf1\\ansi Test role\\par Body text}')).text.includes('Test role'));
+  const pdfDoc = extractDocument(Buffer.from('%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf (Hello PDF persona content) Tj ET\nendstream\nendobj\n%%EOF', 'latin1'));
+  check('pdf extraction', pdfDoc.kind === 'text' && pdfDoc.text.includes('Hello PDF persona content'), JSON.stringify(pdfDoc).slice(0, 100));
+  const odtDoc = extractDocument(makeZipStored([
+    ['mimetype', 'application/vnd.oasis.opendocument.text'],
+    ['content.xml', '<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><text:p>ODT 角色设定</text:p><text:p>第二段</text:p></office:document-content>'],
+  ]));
+  check('odt extraction', odtDoc.kind === 'text' && odtDoc.text.includes('ODT 角色设定') && odtDoc.text.includes('第二段'), JSON.stringify(odtDoc).slice(0, 100));
+  const epubDoc = extractDocument(makeZipStored([
+    ['mimetype', 'application/epub+zip'],
+    ['META-INF/container.xml', '<container/>'],
+    ['OEBPS/ch1.xhtml', '<html><body><p>EPUB 角色</p></body></html>'],
+  ]));
+  check('epub extraction', epubDoc.kind === 'text' && epubDoc.text.includes('EPUB 角色'), JSON.stringify(epubDoc).slice(0, 100));
+  const bundleDoc = extractDocument(makeZipStored([['a.md', '# A'], ['b.txt', 'B']]));
+  check('zip bundle', bundleDoc.kind === 'bundle' && bundleDoc.files.length === 2, JSON.stringify(bundleDoc).slice(0, 100));
+  check('unsupported binary', extractDocument(Buffer.from([0, 1, 2, 3])).kind === 'unsupported');
 
   // Every import goes through the AI normalizer first.
   const normalizedJson = JSON.stringify({
