@@ -3,7 +3,7 @@
 > 版本：v1.0（目标版本，P0–P2 关键项已实现）
 > 日期：2026-11-06
 > 依据：五轮 QA 决策（见附录 A）
-> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"；v0.4 确认 preset 不覆盖并记录 P0 验证；v0.5–v0.8 单点登录、编辑器、入口收敛、关键词设定与卡片管理；v1.0 收口偏好设置/备份恢复/审计/多窗口同步/SillyTavern 导出
+> 修订：v0.2 修复 12 处内部不一致；v0.3 新增"任意格式导入"；v0.4 确认 preset 不覆盖并记录 P0 验证；v0.5–v0.8 单点登录、编辑器、入口收敛、关键词设定与卡片管理；v1.0 收口偏好设置/备份恢复/审计/多窗口同步/SillyTavern 导出；v1.0.1 通用导入入口（PNG/JSON/MD/文本/拖拽）
 > 状态：目标版本已实现并安装验证
 
 ---
@@ -872,6 +872,24 @@ persona_save_draft({
 
 - 插件 `package.json` 版本 **1.0.0**；设计文档标记 v1.0（目标版本）。
 - `node test-smoke.mjs` 覆盖：格式解析、登录/卸载、草稿、导入（ST/MD/TXT）、导出（MD / ST JSON）、备份恢复、配置钳制、审计、关键词设定、预览；全部通过。
+
+## 附录 H. v1.0.1 通用导入入口（2026-11-06）
+
+问题：登录页只接受"名字 / 纯文本"——SillyTavern 导出的 PNG 角色卡无法导入（角色数据藏在 PNG 元数据里），粘贴 JSON 也会被当成纯文本建卡。
+
+修复：
+
+- 新增 `lib/png.js`：直接解析 PNG chunk，支持 `tEXt / zTXt / iTXt` 中的 `chara`、`ccv3`、`character` 关键字；载荷兼容 base64 与裸 JSON，压缩块用 zlib 解压。
+- `PersonaStore.importBinary({ data, filename })`：PNG 先提取内嵌 JSON 再走 `importText`；其他文件按 UTF-8 文本走 `importText`（SillyTavern JSON / 本系统 Markdown / 纯文本）。
+- 新路由 `POST /import-file?filename=&login=1`：raw body（≤16MB，action 头校验）；`login=1` 时导入后直接挂载。
+- 登录页新增「选择角色卡文件」和拖拽区（.png / .json / .md / .txt）；卡片页的导入与拖拽也改走二进制通道，PNG 不再需要先转文本。
+- `loginInput` 的长文本回退从"原文建卡"改为 `importText`：粘贴 SillyTavern JSON / 本系统 Markdown / 纯文本都能被识别；短输入仍先按名字匹配。纯文本仍逐字进入 identity，不经过模型整理。
+
+验证（2026-11-06 实测）：
+
+- 合成 SillyTavern PNG（tEXt base64 卡）→ `POST /import-file?login=1` → `imported.png=true / format=sillytavern / name=PNG验证人格`，挂载即时切换。
+- 登录页粘贴 SillyTavern JSON → `loginInput` 解析建卡并挂载（不再产生原始 JSON 文本卡）。
+- 单测新增 tEXt / zTXt / iTXt / 无卡 PNG 拒绝 / 文本缓冲导入断言，全部通过。
 
 
 

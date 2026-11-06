@@ -19,6 +19,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { parseCard, serializeCard, slugify } from './cards.js';
+import { extractPngCardText, isPng } from './png.js';
 
 const MAX_RAW_BYTES = 200 * 1024;
 const DEFAULT_EXAMPLES = ['once', 'always', 'off'];
@@ -707,6 +708,27 @@ export class PersonaStore {
     });
     this.appendAudit({ type: 'card-import', cardId: textCard.id, format: 'text', filename: origin });
     return { card: textCard, format: 'text' };
+  }
+
+  /**
+   * Import one uploaded file's bytes as a card. PNG character cards are read
+   * from their embedded metadata; anything else is decoded as UTF-8 text and
+   * routed through importText (JSON / Markdown card / plain text).
+   * @param {{ data: Uint8Array, filename?: string }} payload
+   * @returns {{ card: Record<string, any>, format: string, png: boolean }}
+   */
+  importBinary(payload) {
+    const data = payload?.data;
+    if (!(data instanceof Uint8Array) || data.length === 0) throw new Error('导入内容为空');
+    const filename = clampString(payload?.filename).trim();
+    if (isPng(data)) {
+      const text = extractPngCardText(data);
+      if (text === null) throw new Error('这张 PNG 里没有找到角色卡数据（需要 SillyTavern 导出的角色卡 PNG）');
+      return { ...this.importText({ text, filename }), png: true };
+    }
+    const text = Buffer.from(data).toString('utf8').replace(/^\uFEFF/, '');
+    if (text.trim().length === 0) throw new Error('文件内容为空或不是文本文件');
+    return { ...this.importText({ text, filename }), png: false };
   }
 
   /**

@@ -1,6 +1,6 @@
 {
   "name": "dsh-persona",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Global persona system for DeepSeek Harness: user-level persona cards, one global login shared by every session, a dedicated login page, and any-format persona import.",
   "keywords": ["dsh", "dsh-plugin", "persona", "character-card", "system-prompt"],

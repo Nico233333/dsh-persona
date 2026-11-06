@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
 import { renderPreviewCard } from './index.js';
@@ -237,6 +238,82 @@ source:
   const importedText = store.importText({ text: '第一行是名字\n正文。', filename: 'plain.txt' });
   check('import text format', importedText.format === 'text', importedText.format);
   check('import text verbatim', importedText.card.sections.identity === '第一行是名字\n正文。');
+
+  // PNG SillyTavern cards: the card JSON hides in a text chunk (tEXt/zTXt/iTXt).
+  const pngCardJson = JSON.stringify({
+    name: 'PNG人格',
+    description: '来自 PNG 的角色卡。',
+    personality: '安静。',
+    character_book: { entries: [{ name: '设定', keys: ['png'], content: '设定内容。', enabled: true }] },
+  });
+  const base64Card = Buffer.from(pngCardJson, 'utf8').toString('base64');
+  const pngChunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length, 0);
+    return Buffer.concat([length, Buffer.from(type, 'latin1'), data, Buffer.alloc(4)]);
+  };
+  const makePng = (chunks) => Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    ...chunks,
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const textChunk = (keyword, payload, compressed = false) => Buffer.concat([
+    Buffer.from(keyword, 'latin1'),
+    Buffer.from([0]),
+    ...(compressed ? [Buffer.from([0]), deflateSync(Buffer.from(payload, 'utf8'))] : [Buffer.from(payload, 'utf8')]),
+  ]);
+  const importedPngText = store.importBinary({
+    data: new Uint8Array(makePng([pngChunk('tEXt', Buffer.concat([
+      Buffer.from('chara', 'latin1'),
+      Buffer.from([0]),
+      Buffer.from(base64Card, 'latin1'),
+    ]))])),
+    filename: 'card.png',
+  });
+  check('import png tEXt', importedPngText.png === true && importedPngText.format === 'sillytavern' && importedPngText.card.name === 'PNG人格', JSON.stringify(importedPngText.card?.name));
+  check('import png lore', importedPngText.card.lore.length === 1 && importedPngText.card.lore[0].keys[0] === 'png');
+
+  const importedPngZtxt = store.importBinary({
+    data: new Uint8Array(makePng([pngChunk('zTXt', textChunk('chara', base64Card, true))])),
+    filename: 'card-z.png',
+  });
+  check('import png zTXt', importedPngZtxt.card.name === 'PNG人格', importedPngZtxt.card?.name);
+
+  const itxtData = Buffer.concat([
+    Buffer.from('chara', 'latin1'),
+    Buffer.from([0, 0, 0, 0, 0]), // keyword terminator, flag, method, lang terminator, translated terminator
+    Buffer.from(base64Card, 'latin1'),
+  ]);
+  const importedPngItxt = store.importBinary({
+    data: new Uint8Array(makePng([pngChunk('iTXt', itxtData)])),
+    filename: 'card-i.png',
+  });
+  check('import png iTXt', importedPngItxt.card.name === 'PNG人格', importedPngItxt.card?.name);
+
+  const plainPng = makePng([pngChunk('tEXt', Buffer.concat([
+    Buffer.from('Software', 'latin1'),
+    Buffer.from([0]),
+    Buffer.from('test', 'latin1'),
+  ]))]);
+  let plainPngRejected = false;
+  try {
+    store.importBinary({ data: new Uint8Array(plainPng), filename: 'plain.png' });
+  } catch {
+    plainPngRejected = true;
+  }
+  check('import png without card rejected', plainPngRejected === true);
+
+  const importedBufferMd = store.importBinary({
+    data: new Uint8Array(Buffer.from(handWritten, 'utf8')),
+    filename: 'catgirl.md',
+  });
+  check('import binary markdown', importedBufferMd.format === 'markdown' && importedBufferMd.png === false);
+
+  const importedBufferText = store.importBinary({
+    data: new Uint8Array(Buffer.from('一段纯文本人格。\n第二行。', 'utf8')),
+    filename: 'persona.txt',
+  });
+  check('import binary text', importedBufferText.format === 'text' && importedBufferText.card.sections.identity.includes('一段纯文本人格。'));
 
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({

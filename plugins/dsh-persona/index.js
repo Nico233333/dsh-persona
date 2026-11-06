@@ -20,6 +20,8 @@ import { renderPersona, selectLore } from './lib/cards.js';
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
 const MAX_BODY_BYTES = 1024 * 1024;
+/** Character-card uploads (PNG covers can be a few MB); the JSON routes stay small. */
+const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 /** Build marker: re-evaluated on every module import, so a reload is observable. */
 const BUILD_AT = new Date().toISOString();
 /** Prompt section placement: right after the deployment persona prefix (order 0), before policies. */
@@ -117,6 +119,30 @@ function readJsonBody(req) {
         reject(new Error(`invalid JSON body: ${String(error?.message ?? error)}`));
       }
     });
+    req.on('error', (error) => reject(error));
+  });
+}
+
+/**
+ * Read a bounded raw request body (uploaded character-card files).
+ * @param {import('node:http').IncomingMessage} req
+ * @param {number} [limit]
+ * @returns {Promise<Buffer>}
+ */
+function readBodyBytes(req, limit = MAX_IMPORT_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > limit) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', (error) => reject(error));
   });
 }
@@ -227,8 +253,12 @@ function applyAction(deps, body) {
         const names = cards.map((card) => shortName(card.name) || card.name).join('、') || '（空）';
         return { ok: false, error: 'card-not-found', message: `没有叫「${input}」的人格。现有：${names}；也可以直接把整段人格设定贴进来。` };
       }
-      const created = store.createTextCard({ text: input });
-      store.setGlobal(created.id);
+      try {
+        const imported = store.importText({ text: input, filename: '登录页输入' });
+        store.setGlobal(imported.card.id);
+      } catch (error) {
+        return { ok: false, error: 'login-import-failed', message: String(error?.message ?? error) };
+      }
       break;
     }
     case 'login': {
@@ -554,6 +584,42 @@ async function handleRequest(deps, req, res) {
       } catch {
         sendJson(res, 404, { ok: false, error: 'card-not-found' });
       }
+      return;
+    }
+    if (rest === '/import-file' || rest === '/import-file/') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (req.headers[ACTION_HEADER] !== '1') {
+        sendJson(res, 403, { ok: false, error: 'missing-action-header' });
+        return;
+      }
+      const filename = url.searchParams.get('filename') ?? 'upload';
+      let bytes;
+      try {
+        bytes = await readBodyBytes(req);
+      } catch {
+        sendJson(res, 413, { ok: false, error: 'body-too-large', message: '文件超过 16MB' });
+        return;
+      }
+      let result;
+      try {
+        result = deps.store.importBinary({ data: bytes, filename });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: 'import-failed', message: String(error?.message ?? error) });
+        return;
+      }
+      if (url.searchParams.get('login') === '1') deps.store.setGlobal(result.card.id);
+      sendJson(res, 200, {
+        ...buildState(deps, undefined),
+        imported: {
+          id: result.card.id,
+          name: result.card.name,
+          format: result.format,
+          png: result.png === true,
+        },
+      });
       return;
     }
     if (rest === '/action' || rest === '/action/') {

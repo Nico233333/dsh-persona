@@ -114,6 +114,34 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * Upload character-card files as raw bytes: the Host sniffs PNG metadata,
+     * JSON, Markdown and plain text. With `login: true` the imported card is
+     * mounted immediately.
+     * @param {File[]} files
+     * @param {{ login?: boolean }} [options]
+     * @returns {Promise<Array<Record<string, any>>>} imported summaries.
+     */
+    async function uploadCardFiles(files, options) {
+      const results = [];
+      for (const file of files) {
+        const query = `filename=${encodeURIComponent(file.name)}${options?.login === true ? '&login=1' : ''}`;
+        const response = await fetch(`${API}/import-file?${query}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { [ACTION_HEADER]: '1', 'content-type': 'application/octet-stream' },
+          body: file,
+        });
+        const data = await response.json();
+        if (!response.ok || data?.ok !== true) {
+          throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
+        }
+        patch({ data, busy: null, error: null });
+        results.push(data.imported ?? null);
+      }
+      return results;
+    }
+
     // ---------------------------------------------------------------------
     // Styling helpers
     // ---------------------------------------------------------------------
@@ -320,10 +348,22 @@ window.__ModuleLoader__.load({
     }
 
     function LoginInput(props) {
-      const { cards, submit } = props;
+      const { cards, submit, onFiles } = props;
       const [text, setText] = React.useState('');
       const [error, setError] = React.useState(null);
       const [pending, setPending] = React.useState(false);
+      const fileRef = React.useRef(null);
+
+      const runFiles = (files) => {
+        const list = Array.from(files ?? []);
+        if (list.length === 0) return;
+        setError(null);
+        setPending(true);
+        void onFiles(list).then((message) => {
+          setPending(false);
+          if (message !== null && message !== undefined) setError(message);
+        });
+      };
 
       const run = () => {
         const value = text.trim();
@@ -340,7 +380,11 @@ window.__ModuleLoader__.load({
         });
       };
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+      return h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 8 },
+        onDragOver: (event) => event.preventDefault(),
+        onDrop: (event) => { event.preventDefault(); runFiles(event.dataTransfer?.files); },
+      },
         h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } },
           h('span', { style: { font, fontSize: 14, fontWeight: 600 } }, '输入人格'),
           h('span', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -377,6 +421,27 @@ window.__ModuleLoader__.load({
             boxSizing: 'border-box',
           },
         }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button',
+            disabled: pending,
+            style: buttonStyle(),
+            onClick: () => fileRef.current?.click(),
+          }, '选择角色卡文件'),
+          h('input', {
+            ref: fileRef,
+            type: 'file',
+            multiple: true,
+            accept: '.png,.json,.md,.markdown,.txt,image/png,application/json,text/markdown,text/plain',
+            style: { display: 'none' },
+            onChange: (event) => {
+              const files = event.target.files;
+              event.target.value = '';
+              runFiles(files);
+            },
+          }),
+          h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
+            '支持 SillyTavern PNG / JSON、本系统 Markdown、纯文本；也可以把文件拖到这里，导入后直接挂载。')),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           cards.length > 0
             ? h('span', { style: { font, fontSize: 12, color: COLORS.faint, display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
@@ -532,20 +597,12 @@ window.__ModuleLoader__.load({
 
       const importFileList = async (files) => {
         if (!Array.isArray(files) || files.length === 0) return;
-        const items = [];
-        for (const file of files) {
-          try {
-            items.push({ filename: file.name, text: await file.text() });
-          } catch {
-            /* unreadable file: skipped, the rest still import */
-          }
-        }
-        if (items.length === 0) return;
-        const result = await act('importCards', { items });
-        if (result !== null) {
-          const count = Array.isArray(result.imported) ? result.imported.length : 0;
-          toast(count > 0 ? `已导入 ${count} 张人格卡` : '导入完成');
+        try {
+          const results = await uploadCardFiles(files);
+          toast(`已导入 ${results.length} 个文件`);
           setTab('cards');
+        } catch (error) {
+          toast(`导入失败：${String(error?.message ?? error)}`);
         }
       };
 
@@ -630,7 +687,7 @@ window.__ModuleLoader__.load({
           ref: fileInputRef,
           type: 'file',
           multiple: true,
-          accept: '.md,.markdown,.json,.txt,application/json,text/plain,text/markdown',
+          accept: '.md,.markdown,.json,.txt,.png,image/png,application/json,text/plain,text/markdown',
           style: { display: 'none' },
           onChange: (event) => { void onFilesPicked(event); },
         }),
@@ -698,6 +755,16 @@ window.__ModuleLoader__.load({
                   if (message === null) toast(`已挂载：${getSnapshot().data?.login?.name ?? value}`);
                   return message;
                 }),
+                onFiles: async (files) => {
+                  try {
+                    const results = await uploadCardFiles(files, { login: true });
+                    const first = results.find((item) => item !== null);
+                    toast(first ? `已导入并挂载：${first.name}` : '已导入并挂载');
+                    return null;
+                  } catch (error) {
+                    return String(error?.message ?? error);
+                  }
+                },
               }),
               h('div', {
                 style: {
@@ -723,7 +790,7 @@ window.__ModuleLoader__.load({
               cardsToolbar,
               tagChips,
               h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                '也可以把 .md / .json / .txt 文件直接拖到这里导入。'),
+                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt 文件直接拖到这里导入。'),
               cards.length === 0
                 ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                   '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')
