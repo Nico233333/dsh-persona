@@ -30,6 +30,22 @@ function clampString(value, fallback = '') {
   return typeof value === 'string' ? value : fallback;
 }
 
+/**
+ * Cheap signature check for common raster images, used only to give a helpful
+ * import error when a picture carries no character-card metadata.
+ * @param {Uint8Array} data
+ * @returns {boolean}
+ */
+function looksLikeImage(data) {
+  if (!(data instanceof Uint8Array) || data.length < 12) return false;
+  const bytes = Buffer.from(data);
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true; // jpeg
+  if (bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP') return true;
+  if (bytes.toString('latin1', 0, 3) === 'GIF') return true;
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return true; // avif/mp4 ftyp
+  return false;
+}
+
 /** @param {unknown} value @returns {string[]} */
 function toStringArray(value) {
   return Array.isArray(value) ? value.map((item) => String(item)).filter((item) => item.length > 0) : [];
@@ -129,6 +145,8 @@ export class PersonaStore {
     this.draftsDir = join(dir, 'drafts');
     this.sourcesDir = join(dir, 'sources');
     this.avatarsDir = join(dir, 'avatars');
+    this.imagesDir = join(dir, 'images');
+    this.splitsDir = join(dir, 'splits');
     this.statePath = join(dir, 'state.json');
     this.overridesPath = join(dir, 'overrides.json');
     this.statsPath = join(dir, 'stats.json');
@@ -272,7 +290,7 @@ export class PersonaStore {
 
   /** Create the directory skeleton; safe to call repeatedly. */
   ensureDirs() {
-    for (const dir of [this.root, this.personasDir, this.draftsDir, this.sourcesDir, this.avatarsDir]) {
+    for (const dir of [this.root, this.personasDir, this.draftsDir, this.sourcesDir, this.avatarsDir, this.imagesDir, this.splitsDir]) {
       mkdirSync(dir, { recursive: true });
     }
   }
@@ -726,9 +744,64 @@ export class PersonaStore {
       if (text === null) throw new Error('这张 PNG 里没有找到角色卡数据（需要 SillyTavern 导出的角色卡 PNG）');
       return { ...this.importText({ text, filename }), png: true };
     }
+    if (looksLikeImage(data)) {
+      throw new Error('这是一张图片，但没有可提取的角色卡数据。若想把多角色插图拆成独立角色，请在对话里把图片发给 AI 并让它拆分（persona_split_image），拆出的角色会出现在草稿箱。');
+    }
     const text = Buffer.from(data).toString('utf8').replace(/^\uFEFF/, '');
     if (text.trim().length === 0) throw new Error('文件内容为空或不是文本文件');
     return { ...this.importText({ text, filename }), png: false };
+  }
+
+  /**
+   * Store one source image used by an AI character split.
+   * @param {{ data: Uint8Array, filename?: string }} payload
+   * @returns {{ id: string, filename: string, ext: string, bytes: number }}
+   */
+  saveImage(payload) {
+    const data = payload?.data;
+    if (!(data instanceof Uint8Array) || data.length === 0) throw new Error('图片内容为空');
+    const filename = clampString(payload?.filename).trim() || 'image';
+    const matched = /\.(png|jpe?g|webp|gif|avif)$/i.exec(filename);
+    const ext = (matched?.[0] ?? '.png').toLowerCase() === '.jpeg' ? '.jpg' : (matched?.[0] ?? '.png').toLowerCase();
+    const id = `img-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    writeFileSync(join(this.imagesDir, `${id}${ext}`), data);
+    return { id, filename, ext, bytes: data.length };
+  }
+
+  /**
+   * Read one stored source image.
+   * @param {string} id image id.
+   * @returns {{ data: Buffer, mime: string, filename: string }}
+   */
+  readImage(id) {
+    if (!/^img-[a-z0-9]+$/i.test(String(id ?? ''))) throw new Error('图片 id 无效');
+    for (const ext of ['.png', '.jpg', '.webp', '.gif', '.avif']) {
+      const file = join(this.imagesDir, `${id}${ext}`);
+      if (!existsSync(file)) continue;
+      const mime = ext === '.jpg' ? 'image/jpeg' : `image/${ext.slice(1)}`;
+      return { data: readFileSync(file), mime, filename: `${id}${ext}` };
+    }
+    throw new Error(`图片不存在: ${id}`);
+  }
+
+  /**
+   * Persist one AI split plan (source image + background + character boxes).
+   * @param {{ imageId: string, originalName?: string, background?: string,
+   *   characters: Array<{ name: string, draftId?: string, bbox?: Record<string, number> }> }} plan
+   * @returns {string} plan id.
+   */
+  saveSplitPlan(plan) {
+    const id = `split-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const record = {
+      id,
+      imageId: plan.imageId,
+      originalName: clampString(plan.originalName),
+      background: clampString(plan.background),
+      characters: Array.isArray(plan.characters) ? plan.characters : [],
+      createdAt: new Date().toISOString(),
+    };
+    this.writeJson(join(this.splitsDir, `${id}.json`), record);
+    return id;
   }
 
   /**

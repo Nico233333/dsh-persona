@@ -315,6 +315,28 @@ source:
   });
   check('import binary text', importedBufferText.format === 'text' && importedBufferText.card.sections.identity.includes('一段纯文本人格。'));
 
+  // Image storage + AI split plan (the model supplies bboxes; Host stores them).
+  const imageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const savedImage = store.saveImage({ data: new Uint8Array(imageBytes), filename: 'cover.webp' });
+  check('saveImage id/ext', /^img-/.test(savedImage.id) && savedImage.ext === '.webp', JSON.stringify(savedImage));
+  const readBackImage = store.readImage(savedImage.id);
+  check('readImage mime/bytes', readBackImage.mime === 'image/webp' && readBackImage.data.length === imageBytes.length);
+  const splitPlanId = store.saveSplitPlan({
+    imageId: savedImage.id,
+    originalName: 'cover.webp',
+    background: '舞台背景',
+    characters: [{ name: '角色A', bbox: { x: 0.1, y: 0.1, width: 0.5, height: 0.8 } }],
+  });
+  check('saveSplitPlan id', /^split-/.test(splitPlanId), splitPlanId);
+
+  let imageOnlyRejected = false;
+  try {
+    store.importBinary({ data: new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]), filename: 'photo.jpg' });
+  } catch (error) {
+    imageOnlyRejected = String(error?.message ?? error).includes('图片');
+  }
+  check('image without metadata gives split guidance', imageOnlyRejected === true);
+
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({
     name: '新建卡',

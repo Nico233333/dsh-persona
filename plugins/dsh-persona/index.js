@@ -16,6 +16,7 @@
  */
 import { PersonaStore } from './lib/store.js';
 import { renderPersona, selectLore } from './lib/cards.js';
+import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
@@ -586,6 +587,22 @@ async function handleRequest(deps, req, res) {
       }
       return;
     }
+    if (rest === '/image' || rest === '/image/') {
+      const id = url.searchParams.get('id') ?? '';
+      try {
+        const image = deps.store.readImage(id);
+        res.writeHead(200, {
+          'Content-Type': image.mime,
+          'Content-Length': image.data.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(image.data);
+      } catch {
+        sendJson(res, 404, { ok: false, error: 'image-not-found' });
+      }
+      return;
+    }
     if (rest === '/import-file' || rest === '/import-file/') {
       if (req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
@@ -1066,6 +1083,129 @@ export function apply(ctx) {
       async execute(args) {
         const result = store.saveDraft(args ?? {});
         return { ...result, note: '草稿不会自动挂载；需要用户到左侧「人格」页手动操作。' };
+      },
+    }));
+    disposers.push(safeRegister({
+      name: 'persona_split_image',
+      description: 'Split one multi-character illustration into separate persona drafts, using YOUR OWN vision (the model the user is talking to). '
+        + 'Look at the image, separate the background from the characters, then call this with the local image path and one entry per visible character: '
+        + 'name, short visual description, optional short persona text, and a normalized bounding box (0..1) so the character can later be cropped out. '
+        + 'The Host stores the image, records the background note and creates one draft per character — the user reviews them in the 人格 page 草稿 tab. '
+        + 'Do not invent characters that are not visible; do not merge two different characters into one entry.',
+      parameters: {
+        type: 'object',
+        properties: {
+          imagePath: {
+            type: 'string',
+            description: 'Absolute path to the local image file the user attached (.png/.jpg/.jpeg/.webp/.gif/.avif, at most 16MB).',
+          },
+          imageName: { type: 'string', description: 'Original file name for display.' },
+          background: {
+            type: 'string',
+            description: 'What the background is and which parts of the picture belong to it, so characters are not mixed with scenery.',
+          },
+          characters: {
+            type: 'array',
+            description: 'One entry per distinct visible character.',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Character name, or a short visual label when the name is unknown.' },
+                description: { type: 'string', description: 'One-line visual description (hair, clothes, pose, role in the picture).' },
+                persona: { type: 'string', description: 'Optional short persona text derived from visual cues only.' },
+                tags: { type: 'array', items: { type: 'string' } },
+                bbox: {
+                  type: 'object',
+                  description: 'Normalized crop box of this character within the image: x/y/width/height in 0..1.',
+                  properties: {
+                    x: { type: 'number' },
+                    y: { type: 'number' },
+                    width: { type: 'number' },
+                    height: { type: 'number' },
+                  },
+                  additionalProperties: false,
+                },
+              },
+              required: ['name'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['imagePath', 'characters'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => {
+          const drafts = Array.isArray(value?.drafts) ? value.drafts : [];
+          const lines = [
+            `已按人物拆分：${drafts.length} 个角色`,
+            value?.background ? `背景：${value.background}` : '',
+            '',
+            ...drafts.map((draft) => `- ${draft.name}（草稿 ${draft.draftId}）`),
+            '',
+            '这些是草稿：请让用户到左侧「人格」页 → 已挂载卡片旁的「草稿」页签里确认，再保存为正式卡。',
+          ];
+          return [{ type: 'text', text: lines.filter((line) => line !== null).join('\n') }];
+        },
+      },
+      async execute(args) {
+        const imagePath = typeof args?.imagePath === 'string' ? args.imagePath.trim() : '';
+        if (imagePath.length === 0) throw new Error('persona_split_image: imagePath is required');
+        let data;
+        try {
+          const info = statSync(imagePath);
+          if (!info.isFile()) throw new Error('路径不是文件');
+          if (info.size > MAX_IMPORT_BYTES) throw new Error('图片超过 16MB');
+          data = readFileSync(imagePath);
+        } catch (error) {
+          throw new Error(`persona_split_image: 读取图片失败：${String(error?.message ?? error)}`);
+        }
+        const characters = Array.isArray(args?.characters)
+          ? args.characters.filter((entry) => entry !== null && typeof entry === 'object'
+            && typeof entry.name === 'string' && entry.name.trim().length > 0)
+          : [];
+        if (characters.length === 0) throw new Error('persona_split_image: 至少需要一个角色');
+        if (characters.length > 12) throw new Error('persona_split_image: 单张图最多拆 12 个角色');
+        const imageName = typeof args?.imageName === 'string' && args.imageName.trim().length > 0
+          ? args.imageName.trim()
+          : imagePath.split(/[\\/]/).pop() ?? 'image';
+        const image = store.saveImage({ data, filename: imageName });
+        const drafts = [];
+        for (const character of characters.slice(0, 12)) {
+          const name = character.name.trim().slice(0, 80);
+          const description = typeof character.description === 'string' ? character.description.trim() : '';
+          const personaText = typeof character.persona === 'string' ? character.persona.trim() : '';
+          const sections = {};
+          if (personaText.length > 0) sections.identity = personaText;
+          else if (description.length > 0) sections.identity = `你是「${name}」。\n\n${description}`;
+          else sections.identity = `你是「${name}」。`;
+          const draft = store.saveDraft({
+            name,
+            description,
+            tags: Array.isArray(character.tags) ? character.tags : ['图片拆分'],
+            mode: 'strict',
+            sections,
+            source: {
+              kind: 'image',
+              name: imageName,
+              raw: JSON.stringify({ imageId: image.id, bbox: character.bbox ?? null, background: typeof args?.background === 'string' ? args.background : '' }),
+            },
+          });
+          drafts.push({ draftId: draft.draftId, name });
+        }
+        const planId = store.saveSplitPlan({
+          imageId: image.id,
+          originalName: imageName,
+          background: typeof args?.background === 'string' ? args.background : '',
+          characters: drafts.map((entry, index) => ({ name: entry.name, draftId: entry.draftId, bbox: characters[index]?.bbox ?? null })),
+        });
+        return {
+          planId,
+          imageId: image.id,
+          background: typeof args?.background === 'string' ? args.background : '',
+          drafts,
+        };
       },
     }));
     toolCtx.effect(() => () => {

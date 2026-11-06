@@ -972,7 +972,7 @@ window.__ModuleLoader__.load({
               cardsToolbar,
               tagChips,
               h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt 文件直接拖到这里导入。'),
+                '也可以把 .png（SillyTavern 角色卡）/ .json / .md / .txt 文件直接拖到这里导入。多角色插图则把图片发到对话里，让 AI 拆分后到「草稿」页确认。'),
               cards.length === 0
                 ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                   '还没有人格卡。点「新建」手工写一张，或「导入文件」导入 .md / SillyTavern JSON / 纯文本；也可以到「登录」直接粘贴人格原文。')
@@ -994,7 +994,7 @@ window.__ModuleLoader__.load({
           tab === 'drafts'
             ? (drafts.length === 0
               ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
-                '草稿箱是空的。在对话里贴一段人设（或上传角色卡/图片），让模型调用 persona_save_draft 生成草稿。')
+                '草稿箱是空的。在对话里贴一段人设，让模型生成草稿；多角色插图则把图片发到对话里，让 AI 拆分（persona_split_image），每个角色会成为一条草稿。')
               : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                 drafts.map((draft) => draftRow(draft, busy, (draftId) => {
                   void act('loginDraft', { cardId: draftId }).then((result) => {
