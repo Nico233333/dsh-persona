@@ -169,7 +169,7 @@ export class PersonaStore {
 
   /**
    * Read the plugin preferences, clamping anything hand-edited out of range.
-   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean }}
+   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean, enrichFromWeb: boolean }}
    */
   config() {
     const raw = this.readJson(join(this.root, 'config.json'), {});
@@ -178,13 +178,14 @@ export class PersonaStore {
       maxRenderedChars: Math.min(60000, Math.max(2000, Math.round(configured))),
       inheritToSubagents: raw.inheritToSubagents === true,
       audit: raw.audit !== false,
+      enrichFromWeb: raw.enrichFromWeb !== false,
     };
   }
 
   /**
    * Persist plugin preferences.
-   * @param {{ maxRenderedChars?: number, inheritToSubagents?: boolean, audit?: boolean }} patch
-   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean }}
+   * @param {{ maxRenderedChars?: number, inheritToSubagents?: boolean, audit?: boolean, enrichFromWeb?: boolean }} patch
+   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean, enrichFromWeb: boolean }}
    */
   saveConfig(patch) {
     const current = this.config();
@@ -194,6 +195,7 @@ export class PersonaStore {
         : current.maxRenderedChars,
       inheritToSubagents: typeof patch?.inheritToSubagents === 'boolean' ? patch.inheritToSubagents : current.inheritToSubagents,
       audit: typeof patch?.audit === 'boolean' ? patch.audit : current.audit,
+      enrichFromWeb: typeof patch?.enrichFromWeb === 'boolean' ? patch.enrichFromWeb : current.enrichFromWeb,
     };
     this.writeJson(join(this.root, 'config.json'), next);
     this.appendAudit({ type: 'config-save', config: next });

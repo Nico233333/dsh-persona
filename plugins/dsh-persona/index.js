@@ -16,7 +16,7 @@
  */
 import { PersonaStore } from './lib/store.js';
 import { renderPersona, selectLore } from './lib/cards.js';
-import { extractDocument } from './lib/ingest.js';
+import { extractDocument, htmlToText } from './lib/ingest.js';
 import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
@@ -446,6 +446,7 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
     '3. 不要遗漏资料里的重要设定，也不要混入资料之外的内容。',
     '4. 输出格式：{"name":"...","description":"一句话","tags":["..."],"identity":"身份与背景","personality":"性格与行为准则","style":"语言风格","boundaries":"禁忌与边界","opening":"开场白","lore":[{"title":"...","keys":["..."],"content":"..."}]}',
     '5. identity 最多 1200 字，其它分节最多 600 字；lore 最多 8 条、每条最多 500 字。只输出 JSON，不要解释。',
+    '6. JSON 顶层额外返回：subject（角色名）、work（所属作品；原创或未知留空）、needsSupplement（仅当角色明确出自知名动漫/游戏/影视/小说且卡内信息不足时为 true）、searchQueries（最多3条用于检索官方资料的查询词）。',
   ].join('\n');
   let reply;
   try {
@@ -485,7 +486,163 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
     source: { type: 'ai', origin: meta?.filename ?? '' },
   });
   store.appendAudit({ type: 'ai-normalize', cardId: card.id, filename: meta?.filename ?? '' });
-  return { ok: true, card };
+  const hints = {
+    subject: typeof parsed.subject === 'string' ? parsed.subject.trim() : name,
+    work: typeof parsed.work === 'string' ? parsed.work.trim() : '',
+    needsSupplement: parsed.needsSupplement === true,
+    searchQueries: Array.isArray(parsed.searchQueries)
+      ? parsed.searchQueries.map(String).map((query) => query.trim()).filter(Boolean).slice(0, 3)
+      : [],
+  };
+  return { ok: true, card, hints };
+}
+
+/**
+ * Enrich one imported card from the web: search official/wiki-adjacent sources,
+ * fetch up to two pages, then ask the current model to add ONLY missing pieces.
+ * Existing complete sections are appended to, never replaced; supplements carry
+ * their source URLs and are audited.
+ * @param {any} ctx Host context.
+ * @param {PersonaStore} store persona store.
+ * @param {Record<string, any>} card freshly imported card.
+ * @param {{ subject?: string, work?: string, needsSupplement?: boolean, searchQueries?: string[] }} hints
+ * @returns {Promise<{ ok: boolean, added?: string[], loreAdded?: number, sources?: string[], reason?: string }>}
+ */
+export async function aiEnrichCard(ctx, store, card, hints) {
+  const web = ctx.get('web');
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (web === undefined || web === null || typeof web.search !== 'function' || typeof web.fetch !== 'function') {
+    return { ok: false, reason: 'web-unavailable' };
+  }
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, reason: 'ai-unavailable' };
+  }
+  const subject = (typeof hints?.subject === 'string' && hints.subject.trim().length > 0 ? hints.subject : card.name).trim();
+  const work = typeof hints?.work === 'string' ? hints.work.trim() : '';
+  const sectionChars = Object.values(card.sections ?? {}).reduce((sum, value) => sum + (typeof value === 'string' ? value.length : 0), 0);
+  // Known-work characters whose card is still thin get enriched even if the
+  // model did not explicitly flag itself; original characters never do.
+  const shouldEnrich = hints?.needsSupplement === true || (work.length > 0 && sectionChars < 900);
+  if (!shouldEnrich) return { ok: false, reason: 'not-needed' };
+  const queries = (Array.isArray(hints.searchQueries) ? hints.searchQueries : [])
+    .map(String).map((query) => query.trim()).filter(Boolean).slice(0, 3);
+  if (queries.length === 0) {
+    queries.push(`${subject} ${work} 设定`, `${work} ${subject} 官方 wiki`);
+  }
+  const signals = [];
+  const search = async (query) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      return await web.search({ query, maxResults: 4 }, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const sourceMap = new Map();
+  for (const query of queries) {
+    try {
+      const result = await search(query);
+      if (typeof result?.content === 'string' && result.content.trim().length > 0) {
+        signals.push(`搜索摘要：${result.content.trim().slice(0, 1200)}`);
+      }
+      for (const source of result?.sources ?? []) {
+        if (typeof source?.url === 'string' && source.url.startsWith('http') && !sourceMap.has(source.url)) {
+          sourceMap.set(source.url, {
+            url: source.url,
+            title: typeof source.title === 'string' ? source.title : '',
+            snippet: (source.summary ?? source.snippet ?? '').toString().slice(0, 600),
+          });
+        }
+      }
+    } catch {
+      /* one failed query must not abort enrichment */
+    }
+  }
+  const sources = [...sourceMap.values()].slice(0, 6);
+  const pages = [];
+  for (const source of sources.slice(0, 2)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const fetched = await web.fetch({ url: source.url }, controller.signal);
+      if (fetched !== undefined && fetched !== null && fetched.statusCode >= 200 && fetched.statusCode < 300 && fetched.body) {
+        const raw = String(fetched.body.content ?? '');
+        const text = (fetched.body.kind === 'html' ? htmlToText(raw) : raw).trim().slice(0, 5000);
+        if (text.length > 0) pages.push({ url: source.url, title: source.title, text });
+      }
+    } catch {
+      /* a blocked page never fails the import */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const material = [
+    ...signals,
+    ...sources.map((source) => `- [${source.title || source.url}] ${source.snippet}`),
+    ...pages.map((page) => `### ${page.title || page.url}\n${page.url}\n${page.text}`),
+  ].join('\n').trim();
+  if (material.length === 0) return { ok: false, reason: 'no-material' };
+  const cardDigest = JSON.stringify({
+    name: card.name,
+    description: card.description,
+    sections: card.sections,
+    lore: card.lore.map((entry) => ({ title: entry.title, keys: entry.keys, mode: entry.mode, content: entry.content.slice(0, 400) })),
+  }).slice(0, 12000);
+  const system = [
+    '你是设定补全器。输入：现有角色卡（JSON）+ 网络资料。',
+    '任务：只补充卡里缺失或明显不足的部分，不覆盖、不改写已有完整内容；绝不编造网络资料之外的信息。',
+    '输出严格 JSON：{"sections":{"identity":"...","personality":"...","style":"...","boundaries":"...","opening":"..."},"lore":[{"title":"...","keys":["..."],"content":"..."}],"usedSources":["url"],"notes":"一句话"}',
+    'sections 只给需要补的字段；lore 最多 3 条，content 末尾必须写「（来源：url）」；总长度控制在 2000 字以内；只输出 JSON。',
+  ].join('\n');
+  const prompt = `=== 现有角色卡 ===\n${cardDigest}\n\n=== 网络资料（可能不完整） ===\n${material.slice(0, 18000)}\n\n=== 输出 ===\n只输出 JSON。`;
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, prompt, 3072);
+  } catch {
+    return { ok: false, reason: 'ai-failed' };
+  }
+  const parsed = parseJsonLoose(reply);
+  if (parsed === null) return { ok: false, reason: 'ai-invalid' };
+  const sections = { ...card.sections };
+  const added = [];
+  for (const key of ['identity', 'personality', 'style', 'boundaries', 'opening']) {
+    const extra = typeof parsed.sections?.[key] === 'string' ? parsed.sections[key].trim() : '';
+    if (extra.length === 0) continue;
+    const current = (sections[key] ?? '').trim();
+    if (current.length === 0) {
+      sections[key] = extra;
+      added.push(key);
+    } else if (extra.length > 40 && !current.includes(extra.slice(0, 40))) {
+      sections[key] = `${current}\n\n${extra}`;
+      added.push(key);
+    }
+  }
+  const lore = [...card.lore];
+  const existingTitles = new Set(lore.map((entry) => entry.title));
+  const usedSources = new Set();
+  for (const entry of Array.isArray(parsed.lore) ? parsed.lore : []) {
+    const content = typeof entry?.content === 'string' ? entry.content.trim() : '';
+    if (content.length < 10) continue;
+    const title = (typeof entry.title === 'string' && entry.title.trim().length > 0 ? entry.title.trim() : '补充设定').slice(0, 80);
+    if (existingTitles.has(title)) continue;
+    existingTitles.add(title);
+    const keys = Array.isArray(entry.keys) ? entry.keys.map(String).map((key) => key.trim()).filter(Boolean).slice(0, 12) : [];
+    lore.push({
+      title: `补充：${title}`.slice(0, 80),
+      keys,
+      mode: keys.length > 0 ? 'keyword' : 'always',
+      content: content.slice(0, 800),
+    });
+    for (const url of content.match(/https?:\/\/[^\s）)]+/g) ?? []) usedSources.add(url);
+    if (lore.length - card.lore.length >= 3) break;
+  }
+  if (added.length === 0 && lore.length === card.lore.length) return { ok: false, reason: 'nothing-added' };
+  store.updateCard(card.id, { sections, lore, options: card.options, description: card.description, tags: card.tags });
+  store.appendAudit({ type: 'web-enrich', cardId: card.id, sections: added, lore: lore.length - card.lore.length, sources: [...usedSources].slice(0, 5) });
+  return { ok: true, added, loreAdded: lore.length - card.lore.length, sources: [...usedSources].slice(0, 5) };
 }
 
 /**
@@ -523,6 +680,10 @@ async function importOne(deps, extraction, filename, options) {
       const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
       const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename });
       if (normalized.ok === true) {
+        let enrichment = null;
+        if (deps.store.config().enrichFromWeb !== false) {
+          enrichment = await aiEnrichCard(deps.ctx, deps.store, normalized.card, normalized.hints);
+        }
         if (login) deps.store.setGlobal(normalized.card.id);
         return {
           imported: {
@@ -532,6 +693,8 @@ async function importOne(deps, extraction, filename, options) {
             png: false,
             aiNormalized: true,
           },
+          ...(enrichment !== null && enrichment.ok === true ? { enrichment } : {}),
+          ...(enrichment !== null && enrichment.ok !== true ? { enrichmentSkipped: enrichment.reason } : {}),
         };
       }
       aiWarning = normalized.message ?? 'AI 整理失败';

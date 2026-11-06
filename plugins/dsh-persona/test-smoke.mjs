@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
-import { renderPreviewCard, aiSplitCard, aiNormalizeCard } from './index.js';
+import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard } from './index.js';
 import { extractDocxText } from './lib/docx.js';
 import { extractDocument } from './lib/ingest.js';
 
@@ -525,6 +525,45 @@ source:
   check('ai normalize sections', normalized.card.sections.identity === '身份背景。' && normalized.card.sections.opening === '开场。');
   check('ai normalize lore modes', normalized.card.lore[0].mode === 'always' && normalized.card.lore[1].mode === 'keyword', JSON.stringify(normalized.card.lore));
   check('ai normalize persisted', store.hasPersona(normalized.card.id));
+
+  // Proactive web enrichment: known-work card, thin sections, cited supplements.
+  const thinCard = store.createCard({ name: '网络补全角色', description: '资料很少', tags: ['测试'], sections: { identity: '一位来自测试作品的角色。' }, lore: [] });
+  const enrichJson = JSON.stringify({
+    sections: { personality: '补充性格：资料里写她嘴硬心软。', style: '补充语言风格：短句。' },
+    lore: [{ title: '出身', keys: ['出身'], content: '来自官方设定（来源：https://example.com/wiki）' }],
+    usedSources: ['https://example.com/wiki'],
+    notes: '补了两处',
+  });
+  const enrichCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) };
+      if (name === 'web') {
+        return {
+          async search() {
+            return { content: '搜索摘要：测试作品资料。', sources: [{ url: 'https://example.com/wiki', title: 'Example Wiki', snippet: '角色设定摘要' }] };
+          },
+          async fetch() {
+            return { url: 'https://example.com/wiki', statusCode: 200, truncated: false, body: { kind: 'text', content: '角色资料：嘴硬心软。' } };
+          },
+        };
+      }
+      if (name === 'llm') {
+        return {
+          async *stream() {
+            yield { type: 'text-delta', index: 0, text: enrichJson };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const enriched = await aiEnrichCard(enrichCtx, store, thinCard, { subject: '网络补全角色', work: '测试作品', needsSupplement: false, searchQueries: ['网络补全角色 测试作品 wiki'] });
+  check('web enrichment ok', enriched.ok === true && enriched.added.includes('style') && enriched.loreAdded === 1, JSON.stringify(enriched));
+  const enrichedCard = store.getCard(thinCard.id);
+  check('web enrichment appends', enrichedCard.sections.personality.includes('补充性格') && enrichedCard.sections.style.includes('补充语言风格'));
+  check('web enrichment cites source', enrichedCard.lore.some((entry) => entry.title === '补充：出身' && entry.content.includes('https://example.com/wiki')));
+  const skipped = await aiEnrichCard(enrichCtx, store, thinCard, { subject: '网络补全角色', work: '', needsSupplement: false, searchQueries: [] });
+  check('web enrichment skipped for original character', skipped.ok === false && skipped.reason === 'not-needed');
 
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({

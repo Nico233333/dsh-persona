@@ -160,7 +160,11 @@ window.__ModuleLoader__.load({
           results.push(...data.importedMany);
         } else {
           if (typeof data.aiWarning === 'string') toast(`AI 整理失败，已普通导入：${data.aiWarning}`);
-          results.push(data.imported ?? null);
+          const imported = data.imported ?? null;
+          results.push(imported === null ? null : { ...imported, enrichment: data.enrichment ?? null });
+          if (data.enrichment?.ok === true) {
+            toast(`已联网补全：${Array.isArray(data.enrichment.added) ? data.enrichment.added.length : 0} 个分节、${data.enrichment.loreAdded ?? 0} 条设定`);
+          }
         }
       }
       return results;
@@ -810,7 +814,10 @@ window.__ModuleLoader__.load({
             return;
           }
           const normalized = results.filter((item) => item?.aiNormalized === true).length;
-          toast(normalized > 0 ? `已用 AI 整理并导入 ${results.length} 个文件` : `已导入 ${results.length} 个文件`);
+          const enriched = results.filter((item) => item?.enrichment?.ok === true).length;
+          toast(normalized > 0
+            ? `已用 AI 整理并导入 ${results.length} 个文件${enriched > 0 ? `（联网补全 ${enriched} 张）` : ''}`
+            : `已导入 ${results.length} 个文件`);
           setTab('cards');
         } catch (error) {
           toast(`导入失败：${String(error?.message ?? error)}`);
@@ -863,7 +870,7 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const configValue = configDraft ?? data?.config ?? { maxRenderedChars: 12000, inheritToSubagents: false, audit: true };
+      const configValue = configDraft ?? data?.config ?? { maxRenderedChars: 12000, inheritToSubagents: false, audit: true, enrichFromWeb: true };
 
       const saveConfig = () => {
         void act('saveConfig', {
@@ -974,8 +981,11 @@ window.__ModuleLoader__.load({
                       return null;
                     }
                     const first = results.find((item) => item !== null);
+                    const enriched = first?.enrichment?.ok === true
+                      ? `（联网补全 ${Array.isArray(first.enrichment.added) ? first.enrichment.added.length : 0} 处）`
+                      : '';
                     toast(first
-                      ? (first.aiNormalized === true ? `AI 已整理并挂载：${first.name}` : `已导入并挂载：${first.name}`)
+                      ? (first.aiNormalized === true ? `AI 已整理并挂载：${first.name}${enriched}` : `已导入并挂载：${first.name}`)
                       : '已导入并挂载');
                     return null;
                   } catch (error) {
@@ -1068,6 +1078,13 @@ window.__ModuleLoader__.load({
                   onChange: (event) => setConfigDraft({ ...configValue, inheritToSubagents: event.target.checked }),
                 }),
                 '子会话（subagent / teammate）也继承当前挂载人格'),
+              h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: configValue.enrichFromWeb !== false,
+                  onChange: (event) => setConfigDraft({ ...configValue, enrichFromWeb: event.target.checked }),
+                }),
+                '导入时联网补全设定（查 wiki / 官方资料，只补空缺并标注来源）'),
               h('div', { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '备份与恢复'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
