@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
-import { renderPreviewCard } from './index.js';
+import { renderPreviewCard, aiSplitCard } from './index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
 let failures = 0;
@@ -336,6 +336,73 @@ source:
     imageOnlyRejected = String(error?.message ?? error).includes('图片');
   }
   check('image without metadata gives split guidance', imageOnlyRejected === true);
+
+  // Group/world cards: real content lives in character_book, so detection and
+  // the AI split path must work from the recorded entries, not from description.
+  const groupCard = {
+    spec: 'chara_card_v3',
+    spec_version: '3.0',
+    data: {
+      name: '群像卡',
+      description: '',
+      personality: '',
+      first_mes: '一个多角色开场。',
+      character_book: {
+        entries: [
+          { keys: ['角色甲'], content: '<CharA>\nName: 角色甲\n性格：认真。', enabled: true },
+          { keys: ['角色乙'], content: '<CharB>\nName: 角色乙\n性格：活泼。', enabled: true },
+          { keys: ['角色丙'], content: '<CharC>\nName: 角色丙\n性格：安静。', enabled: true },
+          { keys: [], content: '这是一个群像卡的世界背景说明。', enabled: true },
+        ],
+      },
+    },
+  };
+  const groupInspection = store.inspectSillyTavern(JSON.stringify(groupCard));
+  check('inspect group card', groupInspection !== null && groupInspection.groupLike === true, JSON.stringify(groupInspection?.characterNames));
+  check('inspect group names', groupInspection.characterNames.length === 3 && groupInspection.characterNames[0] === '角色甲');
+  check('card digest includes background entry', store.cardDigest(groupInspection).includes('世界背景说明'));
+  const singleInspection = store.inspectSillyTavern(JSON.stringify({ name: '单卡', description: '普通角色' }));
+  check('inspect single card not group', singleInspection !== null && singleInspection.groupLike === false);
+
+  const fakeOutline = JSON.stringify({
+    background: '虚构学园世界。',
+    characters: [
+      { name: '角色甲', summary: '认真的人' },
+      { name: '角色乙', summary: '活泼的人' },
+    ],
+  });
+  const fakeCharacter = JSON.stringify({
+    name: '角色甲',
+    description: '认真的人',
+    identity: '你是角色甲。',
+    personality: '认真。',
+    style: '简洁。',
+    lore: [{ title: '甲的秘密', keys: ['秘密'], content: '甲有一个秘密。' }],
+  });
+  let fakeCalls = 0;
+  const fakeCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) };
+      if (name === 'llm') {
+        return {
+          async *stream() {
+            fakeCalls += 1;
+            const payload = fakeCalls === 1 ? fakeOutline : fakeCharacter;
+            yield { type: 'text-delta', index: 0, text: payload };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const splitResult = await aiSplitCard(fakeCtx, store, groupInspection, { filename: 'group.png' });
+  check('ai split ok', splitResult.ok === true && splitResult.drafts.length === 3, JSON.stringify(splitResult).slice(0, 160));
+  check('ai split two phases', fakeCalls === 4, String(fakeCalls));
+  check('ai split background', splitResult.background === '虚构学园世界。');
+  const splitDrafts = store.listDrafts().filter((draft) => draft.source?.type === 'ai-split');
+  check('ai split drafts carry world lore', splitDrafts.length === 3
+    && splitDrafts.every((draft) => draft.lore.some((entry) => entry.title === '世界背景' && entry.mode === 'always')), JSON.stringify(splitDrafts.map((d) => d.name)));
+  check('ai split per-character lore', splitDrafts.some((draft) => draft.lore.some((entry) => entry.title === '甲的秘密')));
 
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({

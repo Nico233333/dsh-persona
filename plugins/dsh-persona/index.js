@@ -219,12 +219,211 @@ function buildState(deps, sessionId) {
 }
 
 /**
+ * Parse JSON out of a model reply (tolerates fenced code blocks and prose).
+ * @param {string} text
+ * @returns {any|null}
+ */
+function parseJsonLoose(text) {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed.length === 0) return null;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced === null ? trimmed : fenced[1].trim();
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One text-only model call, returning the concatenated text deltas.
+ * @param {any} llm Host llm service.
+ * @param {{ provider: string, model: string, reasoningEffort?: string }} selection
+ * @param {string} system system prompt.
+ * @param {string} prompt user prompt.
+ * @param {number} maxTokens output budget.
+ * @returns {Promise<string>}
+ */
+async function runLlmText(llm, selection, system, prompt, maxTokens) {
+  let text = '';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 180000);
+  try {
+    for await (const chunk of llm.stream({
+      provider: selection.provider,
+      model: selection.model,
+      system,
+      maxTokens,
+      temperature: 0.2,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      signal: controller.signal,
+    })) {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  return text;
+}
+
+/**
+ * Ask the user's current default model to split a multi-character card into
+ * persona drafts. Uses the Host `llm` service and `agentDefaultModel`, i.e. the
+ * same model the user is talking to — no external service involved.
+ * @param {any} ctx Host context.
+ * @param {PersonaStore} store persona store.
+ * @param {{ data: any }} inspection result of store.inspectSillyTavern.
+ * @param {{ filename?: string }} meta import provenance.
+ * @returns {Promise<{ ok: boolean, drafts?: Array<{draftId: string, name: string}>, background?: string, message?: string }>}
+ */
+export async function aiSplitCard(ctx, store, inspection, meta) {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型，无法用 AI 拆卡（需要 llm + agentDefaultModel）' };
+  }
+  // Phase 1: light outline (background + character list). Deliberately small so
+  // the reply can never be cut by the output-token limit.
+  const outlineSystem = [
+    '你是一个多角色酒馆卡拆分器。读取卡内记录，识别世界背景和所有可扮演角色，输出严格 JSON：',
+    '{"background":"世界背景摘要，最多500字","characters":[{"name":"中文角色名","summary":"一句话"}]}',
+    '规则：只用记录里的信息；世界/规则/变量条目不是角色；角色名优先用条目关键词；最多16个角色；只输出 JSON。',
+  ].join('\n');
+  const candidates = Array.isArray(inspection.characterNames) && inspection.characterNames.length > 0
+    ? `\n\n=== 卡内条目里出现的候选角色（尽量全部覆盖，不要遗漏）===\n${inspection.characterNames.join('、')}`
+    : '';
+  const outlinePrompt = `=== 卡内记录 ===\n${store.cardDigest(inspection)}${candidates}\n\n=== 输出 ===\n只输出 JSON。`;
+  let outlineText;
+  try {
+    outlineText = await runLlmText(llm, selection, outlineSystem, outlinePrompt, 2048);
+  } catch (error) {
+    return { ok: false, message: `AI 调用失败：${String(error?.message ?? error)}` };
+  }
+  const outline = parseJsonLoose(outlineText);
+  if (outline === null || !Array.isArray(outline.characters) || outline.characters.length === 0) {
+    const preview = String(outlineText ?? '').replace(/\s+/g, ' ').slice(0, 240);
+    return { ok: false, message: `AI 没有返回可解析的角色清单（${String(outlineText ?? '').length} 字符）：${preview}` };
+  }
+  const background = typeof outline.background === 'string' ? outline.background.trim() : '';
+  // Card-recorded candidate names are authoritative (deterministic); the AI
+  // outline only fills in when the book carries no named character entries.
+  const recordedNames = Array.isArray(inspection.characterNames) ? inspection.characterNames : [];
+  const outlineNames = outline.characters
+    .map((entry) => (typeof entry?.name === 'string' ? entry.name.trim() : ''))
+    .filter((name) => name.length > 0);
+  const names = [...new Set((recordedNames.length > 0 ? recordedNames : outlineNames)
+    .map((name) => String(name).trim())
+    .filter((name) => name.length > 0))].slice(0, 20);
+  if (names.length === 0) return { ok: false, message: 'AI 没有识别出角色名' };
+
+  // Phase 2: one small structured call per character, four at a time, so each
+  // reply stays comfortably inside the output budget.
+  const characterSystem = [
+    '你在为一张多角色卡里的单个角色生成人格卡字段。只用给定资料，不要编造。输出严格 JSON：',
+    '{"name":"角色名","description":"一句话","tags":["标签"],"identity":"身份与背景，最多600字","personality":"性格与行为准则，最多300字","style":"语言风格，最多240字","boundaries":"禁忌与边界，最多240字","opening":"开场白，最多160字","lore":[{"title":"该角色专属设定","keys":["触发词"],"content":"最多300字"}]}',
+    '只输出该角色的 JSON；没有的字段用空字符串；lore 最多2条。',
+  ].join('\n');
+  const batchSize = 4;
+  const batches = [];
+  for (let index = 0; index < names.length; index += batchSize) {
+    batches.push(names.slice(index, index + batchSize));
+  }
+  async function loadCharacter(name) {
+    const excerpt = store.characterExcerpt(inspection, name);
+    if (recordedNames.length > 0 && !excerpt.includes('## 该角色的卡内档案')) return null;
+    const prompt = `## 角色名：${name}\n\n=== 该角色与世界的记录 ===\n${excerpt}\n\n=== 输出 ===\n只输出 JSON。`;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const text = await runLlmText(llm, selection, characterSystem, prompt, 2048);
+        const parsedCharacter = parseJsonLoose(text);
+        if (parsedCharacter !== null && typeof parsedCharacter === 'object') {
+          return { ...parsedCharacter, name };
+        }
+      } catch {
+        /* retry once, then skip this character */
+      }
+    }
+    return null;
+  }
+  const batchResults = await Promise.all(batches.map((batch) => Promise.all(batch.map((name) => loadCharacter(name)))));
+  const characters = [];
+  for (const batch of batchResults) {
+    for (const character of batch) {
+      if (character !== null) characters.push(character);
+    }
+  }
+  // Fallback: a character whose structured call failed twice still gets a
+  // draft built from the recorded entry text, clearly marked as unpolished.
+  for (const name of names) {
+    if (characters.some((character) => character.name === name)) continue;
+    const excerpt = store.characterExcerpt(inspection, name);
+    if (excerpt.length === 0) continue;
+    characters.push({
+      name,
+      description: '卡内档案原文（AI 未能整理）',
+      identity: excerpt.replace(/^#{2,6}\s*/gm, '').slice(0, 1600),
+      lore: [],
+    });
+  }
+  if (characters.length === 0) return { ok: false, message: 'AI 没有生成任何有效角色' };
+  const parsed = { background, characters };
+  const skipped = names.filter((name) => !characters.some((character) => character.name === name));
+  const drafts = [];
+  const seen = new Set();
+  for (const character of parsed.characters.slice(0, 20)) {
+    const name = typeof character?.name === 'string' ? character.name.trim() : '';
+    if (name.length === 0 || seen.has(name)) continue;
+    seen.add(name);
+    const sections = {};
+    for (const key of SECTION_KEYS) {
+      if (key === 'examples') continue;
+      const value = character?.[key];
+      if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
+    }
+    if (sections.identity === undefined) sections.identity = `你是「${name}」。`;
+    const lore = [];
+    if (background.length > 0) lore.push({ title: '世界背景', keys: [], mode: 'always', content: background });
+    for (const entry of Array.isArray(character?.lore) ? character.lore : []) {
+      const content = typeof entry?.content === 'string' ? entry.content.trim() : '';
+      if (content.length === 0) continue;
+      lore.push({
+        title: (typeof entry.title === 'string' && entry.title.trim().length > 0 ? entry.title.trim() : '设定').slice(0, 80),
+        keys: Array.isArray(entry.keys) ? entry.keys.map((key) => String(key).trim()).filter(Boolean).slice(0, 24) : [],
+        mode: 'keyword',
+        content,
+      });
+    }
+    try {
+      const draft = store.saveDraft({
+        name,
+        description: typeof character.description === 'string' ? character.description.trim().slice(0, 200) : '',
+        tags: Array.isArray(character.tags) ? character.tags.map(String).slice(0, 12) : ['多角色卡'],
+        mode: 'strict',
+        sections,
+        lore,
+        source: { kind: 'ai-split', name: meta?.filename ?? '', raw: JSON.stringify({ background }) },
+      });
+      drafts.push({ draftId: draft.draftId, name });
+    } catch {
+      /* one malformed character must not lose the others */
+    }
+  }
+  if (drafts.length === 0) return { ok: false, message: 'AI 没有给出有效的角色条目' };
+  store.appendAudit({ type: 'ai-split', filename: meta?.filename ?? '', drafts: drafts.length, skipped: skipped.length });
+  return { ok: true, drafts, background, skipped };
+}
+
+/**
  * Apply one UI action. Mutations are user-only by construction: the model has
  * no tool that reaches this function, and login writes the single global state.
- * @param {{ ctx: any, store: PersonaStore }} deps
+ * @param {{ ctx: any, store: PersonaStore, onConfigChanged?: () => void }} deps
  * @param {Record<string, any>} body
  */
-function applyAction(deps, body) {
+async function applyAction(deps, body) {
   const { store } = deps;
   const action = typeof body.action === 'string' ? body.action : '';
   const sessionId = isSafeSessionId(body.sessionId) ? body.sessionId : undefined;
@@ -255,6 +454,18 @@ function applyAction(deps, body) {
         return { ok: false, error: 'card-not-found', message: `没有叫「${input}」的人格。现有：${names}；也可以直接把整段人格设定贴进来。` };
       }
       try {
+        const inspection = store.inspectSillyTavern(input);
+        if (inspection !== null && inspection.groupLike) {
+          const split = await aiSplitCard(deps.ctx, store, inspection, { filename: '登录页输入' });
+          if (split.ok === true) {
+            return {
+              ...buildState(deps),
+              aiSplit: { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames },
+              message: `检测到多角色卡，已用 AI 拆成 ${split.drafts.length} 个角色草稿；请到「草稿」页选一个挂载。`,
+            };
+          }
+          return { ok: false, error: 'ai-split-failed', message: split.message ?? 'AI 拆卡失败' };
+        }
         const imported = store.importText({ text: input, filename: '登录页输入' });
         store.setGlobal(imported.card.id);
       } catch (error) {
@@ -620,6 +831,28 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 413, { ok: false, error: 'body-too-large', message: '文件超过 16MB' });
         return;
       }
+      let aiInfo = null;
+      let aiWarning = null;
+      try {
+        const extracted = deps.store.extractBinaryCardText(bytes);
+        if (extracted !== null) {
+          const inspection = deps.store.inspectSillyTavern(extracted.text);
+          if (inspection !== null && inspection.groupLike && url.searchParams.get('ai') !== '0') {
+            const split = await aiSplitCard(deps.ctx, deps.store, inspection, { filename });
+            if (split.ok === true) {
+              aiInfo = { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames };
+            } else {
+              aiWarning = split.message ?? 'AI 拆卡失败';
+            }
+          }
+        }
+      } catch {
+        /* card inspection is best-effort; fall through to the deterministic import */
+      }
+      if (aiInfo !== null) {
+        sendJson(res, 200, { ...buildState(deps, undefined), aiSplit: aiInfo, imported: null });
+        return;
+      }
       let result;
       try {
         result = deps.store.importBinary({ data: bytes, filename });
@@ -636,6 +869,7 @@ async function handleRequest(deps, req, res) {
           format: result.format,
           png: result.png === true,
         },
+        ...(aiWarning === null ? {} : { aiWarning }),
       });
       return;
     }
@@ -654,7 +888,7 @@ async function handleRequest(deps, req, res) {
         return null;
       });
       if (body === null) return;
-      const result = applyAction(deps, body);
+      const result = await applyAction(deps, body);
       sendJson(res, result.ok === true ? 200 : 400, result);
       return;
     }

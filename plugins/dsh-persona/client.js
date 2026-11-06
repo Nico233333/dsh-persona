@@ -150,7 +150,16 @@ window.__ModuleLoader__.load({
           throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
         }
         patch({ data, busy: null, error: null });
-        results.push(data.imported ?? null);
+        if (data.aiSplit) {
+          results.push({
+            aiSplit: true,
+            count: Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.length : 0,
+            names: Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.map((draft) => draft.name) : [],
+          });
+        } else {
+          if (typeof data.aiWarning === 'string') toast(`AI 拆卡失败，已普通导入：${data.aiWarning}`);
+          results.push(data.imported ?? null);
+        }
       }
       return results;
     }
@@ -522,6 +531,9 @@ window.__ModuleLoader__.load({
           return data?.message ?? data?.error ?? `HTTP ${response.status}`;
         }
         patch({ data, busy: null, error: null });
+        if (data.aiSplit) {
+          return { info: `已用 AI 拆出 ${Array.isArray(data.aiSplit.drafts) ? data.aiSplit.drafts.length : 0} 个角色草稿，去「草稿」页选一个挂载` };
+        }
         return null;
       } catch (error) {
         patch({ busy: null });
@@ -557,8 +569,16 @@ window.__ModuleLoader__.load({
         setPending(true);
         void submit(value).then((message) => {
           setPending(false);
-          if (message !== null) setError(message);
-          else setText('');
+          if (message === null) {
+            setText('');
+            return;
+          }
+          if (typeof message === 'object') {
+            if (typeof message.info === 'string') toast(message.info);
+            setText('');
+            return;
+          }
+          setError(message);
         });
       };
 
@@ -781,6 +801,13 @@ window.__ModuleLoader__.load({
         if (!Array.isArray(files) || files.length === 0) return;
         try {
           const results = await uploadCardFiles(files);
+          const splits = results.filter((item) => item?.aiSplit === true);
+          if (splits.length > 0) {
+            const total = splits.reduce((sum, item) => sum + (item.count ?? 0), 0);
+            toast(`检测到多角色卡，已用 AI 拆出 ${total} 个角色草稿`);
+            setTab('drafts');
+            return;
+          }
           toast(`已导入 ${results.length} 个文件`);
           setTab('cards');
         } catch (error) {
@@ -940,6 +967,11 @@ window.__ModuleLoader__.load({
                 onFiles: async (files) => {
                   try {
                     const results = await uploadCardFiles(files, { login: true });
+                    const split = results.find((item) => item?.aiSplit === true);
+                    if (split !== undefined) {
+                      toast(`检测到多角色卡，已用 AI 拆出 ${split.count ?? 0} 个角色草稿；到「草稿」页选一个挂载`);
+                      return null;
+                    }
                     const first = results.find((item) => item !== null);
                     toast(first ? `已导入并挂载：${first.name}` : '已导入并挂载');
                     return null;

@@ -753,6 +753,141 @@ export class PersonaStore {
   }
 
   /**
+   * Extract card text from binary uploads without importing anything yet.
+   * @param {Uint8Array} data
+   * @returns {{ text: string, png: boolean }|null}
+   */
+  extractBinaryCardText(data) {
+    if (!(data instanceof Uint8Array) || data.length === 0) return null;
+    if (isPng(data)) {
+      const text = extractPngCardText(data);
+      return text === null ? null : { text, png: true };
+    }
+    if (looksLikeImage(data)) return null;
+    const text = Buffer.from(data).toString('utf8').replace(/^\uFEFF/, '');
+    if (text.trim().length === 0) return null;
+    return { text, png: false };
+  }
+
+  /**
+   * Inspect raw SillyTavern JSON without creating a card. Detects group/world
+   * cards whose real content lives in `character_book` instead of description.
+   * @param {string} text raw JSON text.
+   * @returns {{ data: any, groupLike: boolean, characterNames: string[] }|null}
+   */
+  inspectSillyTavern(text) {
+    const trimmed = clampString(text).trim();
+    if (!trimmed.startsWith('{')) return null;
+    let json;
+    try {
+      json = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    const data = json?.data !== undefined && json?.data !== null && typeof json.data === 'object' ? json.data : json;
+    if (data === null || typeof data !== 'object') return null;
+    const entries = Array.isArray(data.character_book?.entries) ? data.character_book.entries : [];
+    const tagged = entries.filter((entry) => typeof entry?.content === 'string' && /^\s*<[A-Za-z][A-Za-z0-9_]*>/.test(entry.content));
+    const named = entries.filter((entry) => Array.isArray(entry?.keys) && entry.keys.length > 0
+      && typeof entry?.content === 'string' && /(?:Name|名字|姓名)\s*[:：]/.test(entry.content));
+    const characterEntries = tagged.length >= named.length ? tagged : named;
+    const characterNames = [];
+    for (const entry of characterEntries) {
+      const content = String(entry.content ?? '');
+      const tag = /^\s*<([A-Za-z][A-Za-z0-9_]*)>/.exec(content);
+      if (tag !== null && /(status|variable|rule|script|world|system)/i.test(tag[1])) continue;
+      const nameField = /(?:Name|名字|姓名)\s*[:：]\s*([^\n(（]{1,40})/.exec(content);
+      const firstLine = /^<[A-Za-z][A-Za-z0-9_]*>\s*\n?([^\n(（]{2,24})[（(]/.exec(content);
+      let candidate = nameField !== null ? nameField[1] : firstLine !== null ? firstLine[1] : '';
+      candidate = candidate.replace(/\s+/g, '').trim();
+      if (!/[\u4e00-\u9fff]/.test(candidate)) {
+        candidate = Array.isArray(entry.keys) && entry.keys.length > 0
+          ? String(entry.keys[0]).replace(/\s+/g, '').trim()
+          : '';
+      }
+      if (candidate.length === 0 || candidate.length > 20) continue;
+      if (/^[A-Za-z0-9_]+$/.test(candidate)) continue;
+      if (!characterNames.includes(candidate)) characterNames.push(candidate);
+    }
+    return {
+      data,
+      groupLike: characterNames.length >= 3,
+      characterNames: characterNames.slice(0, 24),
+    };
+  }
+
+  /**
+   * Build a bounded text digest of one SillyTavern card for an AI split prompt.
+   * Background/world entries and per-character entries are both included; the
+   * caller's prompt tells the model how to separate them.
+   * @param {{ data: any }} inspection
+   * @returns {string}
+   */
+  cardDigest(inspection) {
+    const data = inspection?.data ?? {};
+    const parts = [];
+    const push = (label, value, max) => {
+      if (typeof value !== 'string' || value.trim().length === 0) return;
+      parts.push(`## ${label}\n${value.trim().slice(0, max)}`);
+    };
+    push('卡名', data.name, 120);
+    push('描述', data.description, 2000);
+    push('性格', data.personality, 1500);
+    push('场景', data.scenario, 1500);
+    push('开场', data.first_mes, 2500);
+    push('示例对话', data.mes_example, 1200);
+    const entries = (Array.isArray(data.character_book?.entries) ? data.character_book.entries : [])
+      .filter((entry) => entry?.enabled !== false && typeof entry?.content === 'string' && entry.content.trim().length > 0);
+    parts.push(`## 卡内设定库（共 ${entries.length} 条；关键词为空的条目通常是世界/背景/规则）`);
+    let budget = 26000;
+    for (const [index, entry] of entries.entries()) {
+      const content = entry.content.trim();
+      const sliced = content.slice(0, Math.min(1600, budget));
+      if (sliced.length === 0) break;
+      budget -= sliced.length;
+      if (budget <= 0) break;
+      const keys = Array.isArray(entry.keys) ? entry.keys.filter(Boolean).join('、') : '';
+      parts.push(`### 条目 ${index + 1}${keys ? `（关键词：${keys}）` : '（无关键词）'}\n${sliced}`);
+    }
+    return parts.join('\n\n');
+  }
+
+  /**
+   * Build a bounded excerpt for ONE character, used by the per-character AI
+   * pass: world/background entries plus that character's own entry.
+   * @param {{ data: any }} inspection
+   * @param {string} name character name or key.
+   * @returns {string}
+   */
+  characterExcerpt(inspection, name) {
+    const data = inspection?.data ?? {};
+    const entries = (Array.isArray(data.character_book?.entries) ? data.character_book.entries : [])
+      .filter((entry) => entry?.enabled !== false && typeof entry?.content === 'string' && entry.content.trim().length > 0);
+    const needle = String(name ?? '').trim();
+    const target = entries.find((entry) => Array.isArray(entry.keys)
+      && entry.keys.some((key) => {
+        const text = String(key ?? '').trim();
+        return text.length > 0 && (text.includes(needle) || needle.includes(text));
+      }))
+      ?? entries.find((entry) => String(entry.content).includes(needle));
+    const world = entries
+      .filter((entry) => !Array.isArray(entry.keys) || entry.keys.length === 0)
+      .map((entry) => String(entry.content).trim())
+      .join('\n\n')
+      .slice(0, 4000);
+    const parts = [];
+    if (typeof data.first_mes === 'string' && data.first_mes.trim().length > 0) {
+      parts.push(`## 开场示例\n${data.first_mes.trim().slice(0, 1200)}`);
+    }
+    if (typeof data.scenario === 'string' && data.scenario.trim().length > 0) {
+      parts.push(`## 场景\n${data.scenario.trim().slice(0, 800)}`);
+    }
+    if (world.length > 0) parts.push(`## 世界背景\n${world}`);
+    if (target !== undefined) parts.push(`## 该角色的卡内档案\n${String(target.content).trim().slice(0, 3600)}`);
+    return parts.join('\n\n');
+  }
+
+  /**
    * Store one source image used by an AI character split.
    * @param {{ data: Uint8Array, filename?: string }} payload
    * @returns {{ id: string, filename: string, ext: string, bytes: number }}
