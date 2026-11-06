@@ -891,6 +891,20 @@ persona_save_draft({
 - 登录页粘贴 SillyTavern JSON → `loginInput` 解析建卡并挂载（不再产生原始 JSON 文本卡）。
 - 单测新增 tEXt / zTXt / iTXt / 无卡 PNG 拒绝 / 文本缓冲导入断言，全部通过。
 
+## 附录 I. v1.0.2 对话窗快速挂载/卸载（2026-11-07）
+
+用户要求：实际对话窗口里保留装载/卸载人格的能力，完整管理仍留在「人格」页。
+
+实现：
+
+- `conversation.input.left` 状态片从只读改为可点击按钮；点击在 `shell.overlay` 弹出紧凑面板（左下、Esc 或点遮罩关闭）。
+- 面板内容：当前挂载卡 + 「卸载」按钮；已有卡列表（点击即挂载）；名字输入框（回车挂载）；「打开完整人格页 →」（`layout.selectPanel('persona')`）。
+- 挂载/卸载复用 Host 既有动作（`login` / `logout` / `loginInput`），对话窗不新增写入路径；模型仍然没有挂载能力。
+- 客户端 plugin `inject` 增加 `layout`（仅用于跳转人格页）；面板注册 id `dsh-persona-quick`，order 500。
+- 与 v0.7「对话窗只读」的关系：只读状态展示保留，同时补回快速切换；新建、导入、编辑、草稿、设置等复杂操作仍只在人格页。
+
+刷新页面即生效（纯客户端改动，未改 Host）。
+
 
 
 

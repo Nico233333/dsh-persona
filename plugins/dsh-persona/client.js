@@ -34,8 +34,10 @@ window.__ModuleLoader__.load({
       busy: null,
       toast: null,
       tab: 'cards',
+      quickOpen: false,
     };
     let inflight = null;
+    let layoutApi = null;
 
     function emit() {
       for (const listener of listeners) listener();
@@ -64,6 +66,17 @@ window.__ModuleLoader__.load({
       setTimeout(() => {
         if (snapshot.toast?.message === message) patch({ toast: null });
       }, 3000);
+    }
+
+    /** Open the compact mount/unmount panel anchored above the composer. */
+    function openQuick(sessionId) {
+      patch({ quickOpen: true });
+      void loadState(sessionId ?? null);
+    }
+
+    /** Close the compact mount/unmount panel. */
+    function closeQuick() {
+      patch({ quickOpen: false, error: null });
     }
 
     function stateUrl(sessionId) {
@@ -292,14 +305,16 @@ window.__ModuleLoader__.load({
       const login = data?.login ?? null;
       const label = inherited === false ? '不继承' : login?.name ?? '未挂载';
       const title = inherited === false
-        ? '子会话不继承人格；挂载状态在左侧「人格」页管理'
+        ? '子会话不继承人格（点击可快速挂载/卸载）'
         : login === null
-          ? '当前未挂载人格 — 到左侧「人格」页输入一个人格'
-          : `当前挂载：${login.name}（在左侧「人格」页管理）`;
+          ? '当前未挂载人格 — 点击快速挂载'
+          : `当前挂载：${login.name} — 点击快速挂载/卸载`;
 
-      return h('span', {
+      return h('button', {
+        type: 'button',
         title,
         'aria-label': title,
+        onClick: () => openQuick(sessionId),
         style: {
           font,
           display: 'inline-flex',
@@ -309,8 +324,9 @@ window.__ModuleLoader__.load({
           padding: '3px 8px',
           borderRadius: 999,
           border: `1px solid ${COLORS.border}`,
+          background: 'transparent',
           color: login === null ? COLORS.muted : COLORS.text,
-          cursor: 'default',
+          cursor: 'pointer',
           userSelect: 'none',
           opacity: state.loading && data === null ? 0.6 : 1,
         },
@@ -319,6 +335,172 @@ window.__ModuleLoader__.load({
       h('span', {
         style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 },
       }, label));
+    }
+
+    // ---------------------------------------------------------------------
+    // Quick mount/unmount panel (opened from the composer chip)
+    // ---------------------------------------------------------------------
+
+    function QuickMountPanel() {
+      const state = useStore();
+      const [name, setName] = React.useState('');
+      const [error, setError] = React.useState(null);
+      const [pending, setPending] = React.useState(false);
+
+      React.useEffect(() => {
+        if (!state.quickOpen) {
+          setName('');
+          setError(null);
+          return undefined;
+        }
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') closeQuick();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [state.quickOpen]);
+
+      if (!state.quickOpen) return null;
+      const data = state.data;
+      const login = data?.login ?? null;
+      const cards = Array.isArray(data?.cards) ? data.cards : [];
+      const busy = state.busy !== null || pending;
+
+      const mount = (cardId) => {
+        setPending(true);
+        void act('login', { cardId }).then((result) => {
+          setPending(false);
+          if (result !== null) {
+            toast(`已挂载：${result.login?.name ?? ''}`);
+            closeQuick();
+          } else {
+            setError(getSnapshot().error ?? '挂载失败');
+          }
+        });
+      };
+
+      const unmount = () => {
+        setPending(true);
+        void act('logout').then((result) => {
+          setPending(false);
+          if (result !== null) {
+            toast('已卸载人格');
+            closeQuick();
+          } else {
+            setError(getSnapshot().error ?? '卸载失败');
+          }
+        });
+      };
+
+      const mountByName = () => {
+        const value = name.trim();
+        if (value.length === 0) {
+          setError('先输入人格名');
+          return;
+        }
+        setPending(true);
+        void loginInput(value).then((message) => {
+          setPending(false);
+          if (message !== null) {
+            setError(message);
+          } else {
+            toast(`已挂载：${getSnapshot().data?.login?.name ?? value}`);
+            closeQuick();
+          }
+        });
+      };
+
+      return h('div', {
+        style: { position: 'fixed', inset: 0, zIndex: 40, pointerEvents: 'auto' },
+        onClick: closeQuick,
+      },
+      h('div', {
+        role: 'dialog',
+        'aria-label': '快速挂载人格',
+        onClick: (event) => event.stopPropagation(),
+        style: {
+          position: 'absolute',
+          left: 24,
+          bottom: 110,
+          width: 330,
+          maxWidth: 'calc(100vw - 48px)',
+          maxHeight: '62vh',
+          overflowY: 'auto',
+          background: COLORS.surface,
+          color: COLORS.text,
+          border: `1px solid ${COLORS.border}`,
+          borderRadius: 10,
+          boxShadow: '0 10px 30px rgba(0,0,0,0.16)',
+          padding: 12,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          font,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        h('span', { style: { flex: '1 1 auto', fontSize: 13, fontWeight: 600 } }, '人格'),
+        h('button', {
+          type: 'button',
+          style: { ...buttonStyle('ghost'), fontSize: 16, padding: '0 8px' },
+          onClick: closeQuick,
+          'aria-label': '关闭',
+        }, '×')),
+
+      login === null
+        ? h('div', { style: { fontSize: 12, color: COLORS.muted } }, '当前未挂载人格。')
+        : h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          avatarCircle(login.name, 30),
+          h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
+            h('div', { style: { fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, login.name),
+            h('div', { style: { fontSize: 11, color: COLORS.faint } }, '已挂载')),
+          h('button', { type: 'button', disabled: busy, style: buttonStyle('ghost'), onClick: unmount }, '卸载')),
+
+      h('div', { style: { fontSize: 12, color: COLORS.muted, marginTop: 4 } }, '快速挂载'),
+      cards.length === 0
+        ? h('div', { style: { fontSize: 12, color: COLORS.faint } }, '没有其他卡片；到「人格」页新建或导入。')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 200, overflowY: 'auto' } },
+          cards
+            .filter((card) => card.id !== login?.id)
+            .map((card) => h('button', {
+              key: card.id,
+              type: 'button',
+              disabled: busy,
+              onClick: () => mount(card.id),
+              style: {
+                ...buttonStyle('ghost'),
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                justifyContent: 'flex-start',
+                padding: '4px 6px',
+                textAlign: 'left',
+              },
+            },
+            avatarCircle(card.name, 22),
+            h('span', { style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, card.name)))),
+
+      h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
+        h('input', {
+          value: name,
+          placeholder: '输入人格名，回车挂载',
+          onChange: (event) => { setName(event.target.value); setError(null); },
+          onKeyDown: (event) => { if (event.key === 'Enter') mountByName(); },
+          style: { ...inputStyle(), fontSize: 12 },
+        }),
+        h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: mountByName }, '挂载')),
+
+      error !== null ? errorBox(error) : null,
+
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+        h('button', {
+          type: 'button',
+          style: { ...buttonStyle('ghost'), fontSize: 12 },
+          onClick: () => {
+            closeQuick();
+            layoutApi?.selectPanel?.(PANEL_ID);
+          },
+        }, '打开完整人格页 →'))));
     }
 
     // ---------------------------------------------------------------------
@@ -1307,14 +1489,30 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'layout'],
       apply(ctx) {
+        layoutApi = ctx.get('layout') ?? null;
+
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',
           id: 'dsh-persona-status',
           order: 200,
           inject: (sessionId) => ({ sessionId }),
         }, PersonaStatusChip));
+
+        // Compact mount/unmount panel opened from the composer chip.
+        ctx.slots.inject('shell.overlay', () => {
+          try {
+            return ctx.slots.register({
+              name: 'shell.overlay',
+              id: 'dsh-persona-quick',
+              order: 500,
+            }, QuickMountPanel);
+          } catch (error) {
+            console.warn('[dsh-persona] could not register the quick mount panel:', error);
+            return () => {};
+          }
+        });
 
         // The single persona hub: login, cards, editor, preview and drafts.
         // Guarded so a slot-contract change can never take the status chip down.
