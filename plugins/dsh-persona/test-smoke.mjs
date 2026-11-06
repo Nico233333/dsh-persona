@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona } from './lib/cards.js';
+import { renderPreviewCard } from './index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
 let failures = 0;
@@ -106,14 +107,59 @@ source:
   check('card roundtrip extraction', card.extraction?.mode === 'augment' && card.extraction.inferred[0] === 'style', JSON.stringify(card.extraction));
   check('card roundtrip lore', card.lore.length === 1 && card.lore[0].content === '项目背景。', JSON.stringify(card.lore));
 
-  // Effective persona: global then session override
+  // Login is one global state; a legacy session override never wins.
   check('effective none', store.effective('sess-1') === null);
   store.setGlobal(promoted.id);
   check('effective global', store.effective('sess-1')?.scope === 'global');
-  store.setSession('sess-1', promoted.id);
-  check('effective session', store.effective('sess-1')?.scope === 'session');
-  store.clearSession('sess-1');
-  check('effective global after clear', store.effective('sess-1')?.scope === 'global');
+  check('effective ignores session id', store.effective('sess-2')?.personaId === promoted.id);
+  store.setGlobal(null);
+  check('logout clears login', store.effective('sess-1') === null);
+
+  // Card editor round-trip
+  const updated = store.updateCard(promoted.id, {
+    name: '猫娘助手 · 改',
+    description: '改过的描述',
+    tags: ['anime', 'edited'],
+    sections: { identity: '新身份。', style: '句尾带喵。' },
+    options: { examples: 'always', opening: 'off' },
+  });
+  check('updateCard name', updated.name === '猫娘助手 · 改', updated.name);
+  check('updateCard tags', updated.tags.join(',') === 'anime,edited', updated.tags.join(','));
+  check('updateCard sections replaced', updated.sections.identity === '新身份。' && updated.sections.personality === undefined);
+  check('updateCard options', updated.options.examples === 'always' && updated.options.opening === 'off', JSON.stringify(updated.options));
+  check('updateCard keeps id', updated.id === promoted.id);
+
+  // Editor preview renders without writing to disk.
+  const preview = renderPreviewCard({
+    name: '预览人格',
+    sections: { identity: '甲'.repeat(120), examples: '<user>hi</user>' },
+    options: { examples: 'off', opening: 'off' },
+  });
+  check('preview chars', preview.chars > 100, String(preview.chars));
+  check('preview not truncated', preview.truncated === false);
+  check('preview honors examples off', !preview.text.includes('示例对话'));
+  check('preview honors opening off', !preview.text.includes('开场白'));
+  check('preview includes identity text', preview.text.includes('甲'.repeat(120)));
+
+  const previewLore = renderPreviewCard({
+    name: '有设定的人格',
+    sections: { identity: '正文。' },
+    lore: [{ title: '设定条目', keys: ['k'], mode: 'always', content: '设定内容。' }],
+    options: { examples: 'off', opening: 'off' },
+  });
+  check('preview includes lore', previewLore.text.includes('设定内容。'));
+  const previewNoLore = renderPreviewCard({
+    name: '有设定的人格',
+    sections: { identity: '正文。' },
+    options: { examples: 'off', opening: 'off' },
+  });
+  check('preview lore adds chars', previewLore.chars > previewNoLore.chars, `${previewLore.chars} vs ${previewNoLore.chars}`);
+
+  // Login by pasting raw persona text: created card keeps the text verbatim.
+  const textCard = store.createTextCard({ text: '# 祀\n\n她是一位把权能藏在画笔下的人。\n第二行。' });
+  check('text card name derived', textCard.name === '祀', textCard.name);
+  const textRendered = renderPersona(store.getCard(textCard.id), { includeExamples: false, includeOpening: false });
+  check('text card keeps raw text', textRendered.includes('她是一位把权能藏在画笔下的人。') && textRendered.includes('第二行。'));
 
   // Render
   const rendered = renderPersona(card, { includeExamples: true, includeOpening: true });

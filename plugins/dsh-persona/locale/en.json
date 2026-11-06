@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Persona",
-    "description": "User-level persona cards that follow you across sessions: one global active persona, per-session overrides, and import from any format (text, markdown, JSON, character cards, images)."
+    "description": "User-level persona cards with a single global login: log in once on the dedicated Persona page and every session shares that persona. Import from any format (text, markdown, JSON, character cards, images)."
   }
 }

@@ -5,7 +5,7 @@
  *
  *   config.json      reserved preferences
  *   state.json       { activePersonaId, updatedAt }
- *   overrides.json   { [sessionId]: { personaId, setAt } }
+ *   overrides.json   legacy per-session overrides; cleared on load (global login only)
  *   stats.json       { [cardId]: { activations, lastActivatedAt } }
  *   personas/        one `<id>.md` per card
  *   drafts/          one `<id>.md` per draft (`draft: true`)
@@ -33,6 +33,25 @@ function toStringArray(value) {
   return Array.isArray(value) ? value.map((item) => String(item)).filter((item) => item.length > 0) : [];
 }
 
+/**
+ * Best-effort display name for pasted persona text: first non-empty line with
+ * markdown decoration stripped, capped so a whole paragraph never becomes a name.
+ * @param {string} text
+ * @returns {string}
+ */
+function derivePersonaName(text) {
+  for (const raw of text.split(/\r?\n/u)) {
+    const line = raw
+      .replace(/^[\s>#*\-–—]+/u, '')
+      .replace(/^\*\*|\*\*$/gu, '')
+      .replace(/^「|」$/gu, '')
+      .trim();
+    if (line.length === 0) continue;
+    return line.length > 24 ? `${line.slice(0, 24)}…` : line;
+  }
+  return `新人格 ${new Date().toISOString().slice(0, 10)}`;
+}
+
 export class PersonaStore {
   /** @param {{ dir?: string }} [options] */
   constructor(options = {}) {
@@ -49,6 +68,20 @@ export class PersonaStore {
     this.overridesPath = join(dir, 'overrides.json');
     this.statsPath = join(dir, 'stats.json');
     this.ensureDirs();
+    this.clearLegacyOverrides();
+  }
+
+  /**
+   * Per-session overrides are retired: login is a single global state. Wipe the
+   * legacy file once so an old override cannot resurrect a forgotten persona.
+   */
+  clearLegacyOverrides() {
+    try {
+      const raw = this.readJson(this.overridesPath, {});
+      if (Object.keys(raw).length > 0) this.writeJson(this.overridesPath, {});
+    } catch {
+      /* unreadable legacy file is harmless: it is never consulted again */
+    }
   }
 
   /** Create the directory skeleton; safe to call repeatedly. */
@@ -84,18 +117,6 @@ export class PersonaStore {
       activePersonaId: typeof raw.activePersonaId === 'string' && raw.activePersonaId.length > 0 ? raw.activePersonaId : null,
       updatedAt: clampString(raw.updatedAt) || null,
     };
-  }
-
-  /** @returns {Record<string, { personaId: string, setAt: string }>} */
-  overrides() {
-    const raw = this.readJson(this.overridesPath, {});
-    const out = {};
-    for (const [sessionId, value] of Object.entries(raw)) {
-      if (value === null || typeof value !== 'object') continue;
-      if (typeof value.personaId !== 'string' || value.personaId.length === 0) continue;
-      out[sessionId] = { personaId: value.personaId, setAt: clampString(value.setAt) };
-    }
-    return out;
   }
 
   /** @returns {Record<string, { activations: number, lastActivatedAt: string|null }>} */
@@ -218,17 +239,12 @@ export class PersonaStore {
   }
 
   /**
-   * Resolve the effective persona for a session.
-   * @param {string|undefined} sessionId
-   * @returns {{ personaId: string, scope: 'session'|'global' }|null}
+   * Resolve the logged-in persona. Login is global: every main session shares
+   * the same card, and `sessionId` is accepted only for call-site compatibility.
+   * @param {string|undefined} [_sessionId]
+   * @returns {{ personaId: string, scope: 'global' }|null}
    */
-  effective(sessionId) {
-    if (typeof sessionId === 'string' && sessionId.length > 0) {
-      const override = this.overrides()[sessionId];
-      if (override !== undefined && this.hasPersona(override.personaId)) {
-        return { personaId: override.personaId, scope: 'session' };
-      }
-    }
+  effective(_sessionId) {
     const state = this.state();
     if (state.activePersonaId !== null && this.hasPersona(state.activePersonaId)) {
       return { personaId: state.activePersonaId, scope: 'global' };
@@ -240,22 +256,6 @@ export class PersonaStore {
   setGlobal(cardId) {
     this.writeJson(this.statePath, { activePersonaId: cardId, updatedAt: new Date().toISOString() });
     if (typeof cardId === 'string' && cardId.length > 0) this.bumpStat(cardId);
-  }
-
-  /** @param {string} sessionId @param {string} cardId */
-  setSession(sessionId, cardId) {
-    const overrides = this.overrides();
-    overrides[sessionId] = { personaId: cardId, setAt: new Date().toISOString() };
-    this.writeJson(this.overridesPath, overrides);
-    this.bumpStat(cardId);
-  }
-
-  /** @param {string} sessionId */
-  clearSession(sessionId) {
-    const overrides = this.overrides();
-    if (overrides[sessionId] === undefined) return;
-    delete overrides[sessionId];
-    this.writeJson(this.overridesPath, overrides);
   }
 
   /** @param {string} base @returns {string} an id unused by both personas and drafts. */
@@ -358,6 +358,40 @@ export class PersonaStore {
   }
 
   /**
+   * Create a real (non-draft) card straight from pasted persona text. The text
+   * is kept verbatim in the `identity` section, so what the user typed is what
+   * the model receives — no model-side rewriting step in between.
+   * @param {{ text: string, name?: string, description?: string }} payload
+   * @returns {Record<string, any>} the created card.
+   */
+  createTextCard(payload) {
+    const text = clampString(payload.text).trim();
+    if (text.length === 0) throw new Error('empty persona text');
+    const now = new Date().toISOString();
+    const derived = derivePersonaName(text);
+    const name = clampString(payload.name).trim() || derived;
+    const id = this.uniqueId(slugify(name));
+    const card = {
+      id,
+      name,
+      description: clampString(payload.description).trim(),
+      tags: [],
+      avatar: '',
+      enabled: true,
+      draft: false,
+      options: { examples: 'off', opening: 'off' },
+      createdAt: now,
+      updatedAt: now,
+      source: { type: 'text', origin: '登录页输入' },
+      extraction: null,
+      sections: { identity: text },
+      lore: [],
+    };
+    this.writeCard(this.personasDir, card);
+    return card;
+  }
+
+  /**
    * Promote one draft into a real card.
    * @param {string} draftId draft file stem.
    * @returns {Record<string, any>} the promoted card.
@@ -373,23 +407,40 @@ export class PersonaStore {
     return card;
   }
 
+  /**
+   * Update the editable parts of one existing card.
+   * @param {string} id card id.
+   * @param {{ name?: string, description?: string, tags?: string[], sections?: Record<string, string>,
+   *   options?: { examples?: string, opening?: string } }} patch
+   * @returns {Record<string, any>} the reloaded card.
+   */
+  updateCard(id, patch) {
+    const card = this.getCard(id);
+    if (card === null) throw new Error(`卡片不存在: ${id}`);
+    const sections = {};
+    for (const [key, value] of Object.entries(patch.sections ?? card.sections ?? {})) {
+      if (typeof value === 'string') sections[key] = value;
+    }
+    const next = {
+      ...card,
+      name: clampString(patch.name).trim() || card.name,
+      description: patch.description === undefined ? card.description : clampString(patch.description).trim(),
+      tags: patch.tags === undefined ? card.tags : toStringArray(patch.tags),
+      sections,
+      options: {
+        examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
+        opening: (patch.options?.opening === 'off' ? 'off' : 'context'),
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeCard(this.personasDir, next);
+    return this.getCard(id);
+  }
+
   /** @param {string} draftId */
   deleteDraft(draftId) {
     try { unlinkSync(join(this.draftsDir, `${draftId}.md`)); } catch { /* already gone */ }
     try { unlinkSync(join(this.sourcesDir, `${draftId}.raw`)); } catch { /* no source */ }
-  }
-
-  /** Remove an override whose session no longer exists in the live registry. */
-  pruneOverrides(isLive) {
-    const overrides = this.overrides();
-    let changed = false;
-    for (const sessionId of Object.keys(overrides)) {
-      if (!isLive(sessionId)) {
-        delete overrides[sessionId];
-        changed = true;
-      }
-    }
-    if (changed) this.writeJson(this.overridesPath, overrides);
   }
 }
 

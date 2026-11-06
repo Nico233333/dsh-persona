@@ -5,10 +5,12 @@
  *   1. the user-level persona store (`~/.dsh-persona`),
  *   2. the per-main-session `persona` system-prompt section,
  *   3. the agent tools `persona_list` / `persona_get` / `persona_save_draft`,
- *   4. a same-origin HTTP route the Client half uses for its badge, drawer and
- *      settings page.
+ *   4. a same-origin HTTP route the Client half uses for its status chip, the
+ *      dedicated login page and the settings page.
  *
- * Activation is user-only: no tool here can switch or delete a persona.
+ * Login is one global state: the same card feeds every main session. Activation
+ * is user-only — the only writer is the login page; no tool here can switch or
+ * delete a persona.
  *
  * @module dsh-persona/host
  */
@@ -24,6 +26,7 @@ const BUILD_AT = new Date().toISOString();
 const PERSONA_SECTION_ORDER = 1;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const CARD_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const SECTION_KEYS = ['identity', 'personality', 'style', 'examples', 'boundaries', 'opening'];
 
 /** Host plugin metadata: the core prompt registry is a hard dependency. */
 export const inject = ['systemPrompt'];
@@ -135,29 +138,27 @@ function draftSummary(draft) {
 function buildState(deps, sessionId) {
   const { ctx, store } = deps;
   const state = store.state();
-  const overrides = store.overrides();
   const stats = store.stats();
   const cards = store.listCards().filter((card) => card.broken !== true && card.enabled !== false);
   const byId = new Map(cards.map((card) => [card.id, card]));
-  const globalCard = state.activePersonaId !== null ? byId.get(state.activePersonaId) ?? null : null;
-  const override = typeof sessionId === 'string' ? overrides[sessionId] : undefined;
-  const sessionCard = override !== undefined ? byId.get(override.personaId) ?? null : null;
+  const loginCard = state.activePersonaId !== null ? byId.get(state.activePersonaId) ?? null : null;
   let inherited = true;
   if (isSafeSessionId(sessionId)) {
     const agent = ctx.get('agents')?.get?.(sessionId);
     if (agent !== undefined && agent !== null) inherited = isMainSession(agent);
   }
-  const effective = sessionCard !== null
-    ? { id: sessionCard.id, name: sessionCard.name, scope: 'session' }
-    : globalCard !== null
-      ? { id: globalCard.id, name: globalCard.name, scope: 'global' }
-      : null;
   return {
     ok: true,
     inherited,
-    global: globalCard !== null ? { id: globalCard.id, name: globalCard.name } : null,
-    session: sessionCard !== null ? { id: sessionCard.id, name: sessionCard.name } : null,
-    effective,
+    login: loginCard !== null
+      ? {
+        id: loginCard.id,
+        name: loginCard.name,
+        description: loginCard.description ?? '',
+        tags: Array.isArray(loginCard.tags) ? loginCard.tags : [],
+      }
+      : null,
+    loginAt: state.updatedAt,
     cards: cards.map((card) => cardSummary(card, stats)),
     drafts: store.listDrafts().filter((draft) => draft.broken !== true).map(draftSummary),
   };
@@ -165,7 +166,7 @@ function buildState(deps, sessionId) {
 
 /**
  * Apply one UI action. Mutations are user-only by construction: the model has
- * no tool that reaches this function.
+ * no tool that reaches this function, and login writes the single global state.
  * @param {{ ctx: any, store: PersonaStore }} deps
  * @param {Record<string, any>} body
  */
@@ -175,30 +176,82 @@ function applyAction(deps, body) {
   const sessionId = isSafeSessionId(body.sessionId) ? body.sessionId : undefined;
   const cardId = isSafeCardId(body.cardId) ? body.cardId : undefined;
   switch (action) {
-    case 'setGlobal': {
-      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
-      store.setGlobal(cardId);
-      if (sessionId !== undefined) store.clearSession(sessionId);
+    case 'loginInput': {
+      const input = typeof body.input === 'string' ? body.input.trim() : '';
+      if (input.length === 0) return { ok: false, error: 'empty-input', message: '先输入人格名，或把人格设定贴进来' };
+      const wanted = input.toLowerCase();
+      const cards = store.listCards().filter((card) => card.broken !== true && card.enabled !== false);
+      // A name is matched against id, full name, and the short name before a
+      // parenthetical ("祀（岁之第十三代理人）" → "祀"), so the trigger word works.
+      const shortName = (name) => String(name ?? '').split(/[（(]/u)[0].trim().toLowerCase();
+      const exact = cards.find((card) => card.id.toLowerCase() === wanted
+        || card.name.toLowerCase() === wanted
+        || shortName(card.name) === wanted);
+      const prefixed = exact === undefined
+        ? cards.filter((card) => shortName(card.name).startsWith(wanted) || card.name.toLowerCase().startsWith(wanted))
+        : [];
+      const hit = exact ?? (prefixed.length === 1 ? prefixed[0] : undefined);
+      if (hit !== undefined) {
+        store.setGlobal(hit.id);
+        break;
+      }
+      if (!input.includes('\n') && input.length <= 40) {
+        const names = cards.map((card) => shortName(card.name) || card.name).join('、') || '（空）';
+        return { ok: false, error: 'card-not-found', message: `没有叫「${input}」的人格。现有：${names}；也可以直接把整段人格设定贴进来。` };
+      }
+      const created = store.createTextCard({ text: input });
+      store.setGlobal(created.id);
       break;
     }
-    case 'clearGlobal': {
+    case 'login': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      store.setGlobal(cardId);
+      break;
+    }
+    case 'logout': {
       store.setGlobal(null);
       break;
     }
-    case 'setSession': {
-      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
-      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
-      store.setSession(sessionId, cardId);
-      break;
-    }
-    case 'clearSession': {
-      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
-      store.clearSession(sessionId);
+    case 'loginDraft': {
+      if (cardId === undefined || !store.hasDraft(cardId)) return { ok: false, error: 'draft-not-found' };
+      const card = store.promoteDraft(cardId);
+      store.setGlobal(card.id);
       break;
     }
     case 'promoteDraft': {
       if (cardId === undefined || !store.hasDraft(cardId)) return { ok: false, error: 'draft-not-found' };
       store.promoteDraft(cardId);
+      break;
+    }
+    case 'saveCard': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      const input = body.card;
+      if (input === null || typeof input !== 'object') return { ok: false, error: 'invalid-card' };
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
+      if (name.length === 0) return { ok: false, error: 'name-required', message: '人格名不能为空' };
+      if (name.length > 80) return { ok: false, error: 'name-too-long', message: '人格名最多 80 字' };
+      const sections = {};
+      let total = 0;
+      for (const key of SECTION_KEYS) {
+        const value = input.sections?.[key];
+        if (typeof value !== 'string') continue;
+        if (value.length > 24000) return { ok: false, error: 'section-too-long', message: `「${key}」这一段太长了` };
+        total += value.length;
+        if (value.trim().length > 0) sections[key] = value.trim();
+      }
+      if (total > 60000) return { ok: false, error: 'card-too-large', message: '整张卡超过 60000 字，先精简一下' };
+      const tags = Array.isArray(input.tags)
+        ? input.tags.map((tag) => String(tag).trim()).filter((tag) => tag.length > 0).slice(0, 12)
+        : [];
+      const examples = ['once', 'always', 'off'].includes(input.options?.examples) ? input.options.examples : 'once';
+      const opening = input.options?.opening === 'off' ? 'off' : 'context';
+      store.updateCard(cardId, {
+        name,
+        description: typeof input.description === 'string' ? input.description : '',
+        tags,
+        sections,
+        options: { examples, opening },
+      });
       break;
     }
     case 'deleteDraft': {
@@ -210,6 +263,59 @@ function applyAction(deps, body) {
       return { ok: false, error: `unknown-action:${action}` };
   }
   return buildState(deps, sessionId);
+}
+
+/** @param {Record<string, any>} card */
+function publicCard(card) {
+  return {
+    id: card.id,
+    name: card.name,
+    description: card.description ?? '',
+    tags: Array.isArray(card.tags) ? card.tags : [],
+    options: card.options ?? { examples: 'once', opening: 'context' },
+    source: card.source ?? null,
+    createdAt: card.createdAt ?? null,
+    updatedAt: card.updatedAt ?? null,
+    sections: card.sections ?? {},
+    lore: Array.isArray(card.lore) ? card.lore : [],
+  };
+}
+
+/**
+ * Render an unsaved editor draft, so the settings editor can show exactly what
+ * the model would receive without writing to disk.
+ * @param {Record<string, any>} input editor state.
+ */
+export function renderPreviewCard(input) {
+  const sections = {};
+  for (const key of SECTION_KEYS) {
+    const value = input?.sections?.[key];
+    if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
+  }
+  const options = {
+    examples: ['once', 'always', 'off'].includes(input?.options?.examples) ? input.options.examples : 'once',
+    opening: input?.options?.opening === 'off' ? 'off' : 'context',
+  };
+  const lore = Array.isArray(input?.lore)
+    ? input.lore
+      .filter((entry) => entry !== null && typeof entry === 'object'
+        && typeof entry.title === 'string' && typeof entry.content === 'string')
+      .map((entry) => ({
+        title: entry.title,
+        keys: Array.isArray(entry.keys) ? entry.keys.map(String) : [],
+        mode: ['keyword', 'always', 'off'].includes(entry.mode) ? entry.mode : 'always',
+        content: entry.content,
+      }))
+    : [];
+  const card = {
+    id: 'preview',
+    name: typeof input?.name === 'string' && input.name.trim().length > 0 ? input.name.trim() : '预览',
+    sections,
+    options,
+    lore,
+  };
+  const text = renderPersona(card, { includeExamples: options.examples !== 'off', includeOpening: options.opening !== 'off' });
+  return { text, chars: text.length, truncated: text.includes('已截断') };
 }
 
 /**
@@ -244,10 +350,48 @@ async function handleRequest(deps, req, res) {
         return;
       }
       const text = renderPersona(card, {
-        includeExamples: true,
+        includeExamples: card.options?.examples !== 'off',
         includeOpening: card.options?.opening !== 'off',
       });
       sendJson(res, 200, { ok: true, text, effective });
+      return;
+    }
+    if (rest === '/card' || rest === '/card/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      const card = deps.store.getCard(id);
+      if (card === null) {
+        sendJson(res, 404, { ok: false, error: 'card-not-found' });
+        return;
+      }
+      const text = renderPersona(card, {
+        includeExamples: card.options?.examples !== 'off',
+        includeOpening: card.options?.opening !== 'off',
+      });
+      sendJson(res, 200, {
+        ok: true,
+        card: publicCard(card),
+        chars: text.length,
+        truncated: text.includes('已截断'),
+        prompt: text,
+      });
+      return;
+    }
+    if (rest === '/preview' || rest === '/preview/') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      const body = await readJsonBody(req).catch((error) => {
+        const message = String(error?.message ?? error);
+        sendJson(res, message === 'request body too large' ? 413 : 400, { ok: false, error: 'invalid-body', message });
+        return null;
+      });
+      if (body === null) return;
+      sendJson(res, 200, { ok: true, ...renderPreviewCard(body.card) });
       return;
     }
     if (rest === '/action' || rest === '/action/') {
@@ -306,7 +450,7 @@ async function handleRequest(deps, req, res) {
 
 /** @param {Record<string, any>} result @returns {Array<Record<string, any>>} */
 function renderSaveDraft(result) {
-  const lines = [`草稿已生成：${result.draftId}`, `文件：${result.path}`, '', '草稿不会自动生效：请让用户在「人格」面板的草稿箱里审阅并保存为正式卡，再手动激活。'];
+  const lines = [`草稿已生成：${result.draftId}`, `文件：${result.path}`, '', '草稿不会自动挂载：请在左侧「人格」页的草稿区点「保存并挂载」。'];
   if (Array.isArray(result.missing) && result.missing.length > 0) {
     lines.push('', `缺失字段（未提供，严格模式下保持为空）：${result.missing.join('、')}`);
   }
@@ -460,8 +604,8 @@ export function apply(ctx) {
     };
     disposers.push(safeRegister({
       name: 'persona_list',
-      description: 'List available persona cards and show which persona is effective for the current session. '
-        + 'Read-only: activating or switching a persona is a user action performed in the persona panel, never here.',
+      description: 'List available persona cards and show which persona is currently logged in. '
+        + 'Read-only: logging in or out is a user action performed on the dedicated persona page, never here.',
       parameters: {
         type: 'object',
         properties: {
@@ -473,12 +617,12 @@ export function apply(ctx) {
       output: {
         schema: { type: 'object', additionalProperties: true },
         render: (_args, value) => {
-          const effective = value?.effective;
-          const scopeLabel = effective === null || effective === undefined ? '无' : `${effective.name}（${effective.scope === 'session' ? '仅本会话' : '全局'}）`;
+          const login = value?.login;
+          const scopeLabel = login === null || login === undefined ? '未挂载' : login.name;
           const names = Array.isArray(value?.cards) ? value.cards.map((card) => card.name) : [];
           return [{
             type: 'text',
-            text: `当前生效人格：${scopeLabel}；可选卡片 ${names.length} 张：${names.join('、') || '（空）'}`,
+            text: `当前挂载人格：${scopeLabel}；可选卡片 ${names.length} 张：${names.join('、') || '（空）'}`,
           }];
         },
       },
@@ -493,11 +637,11 @@ export function apply(ctx) {
           return `${card.name} ${card.description} ${(card.tags ?? []).join(' ')}`.toLowerCase().includes(query);
         });
         return {
-          effective: state.effective,
+          login: state.login,
           inherited: state.inherited,
           cards,
           drafts: state.drafts,
-          note: '激活人格只能由用户在「人格」面板中手动操作。',
+          note: '登录（输入并挂载人格）只能由用户在左侧「人格」页操作。',
         };
       },
     }));
@@ -545,7 +689,7 @@ export function apply(ctx) {
       description: 'Turn a persona the user supplied in ANY format into a canonical persona draft. '
         + 'Call this when the user pastes persona text or attaches a card/JSON/image file and asks to keep it as a persona. '
         + 'Extract what the user actually provided into the fixed sections; do not invent content. '
-        + 'The draft is NOT active: tell the user to review it in the persona panel (草稿箱) and activate it manually. '
+        + 'The draft is NOT active: tell the user to review it on the dedicated persona page (左侧「人格」页 → 草稿) and log in there. '
         + 'Never claim you switched the persona.',
       parameters: {
         type: 'object',
@@ -611,7 +755,7 @@ export function apply(ctx) {
       },
       async execute(args) {
         const result = store.saveDraft(args ?? {});
-        return { ...result, note: '草稿不会自动激活；需要用户在人格面板中审阅并手动操作。' };
+        return { ...result, note: '草稿不会自动挂载；需要用户到左侧「人格」页手动操作。' };
       },
     }));
     toolCtx.effect(() => () => {
