@@ -208,7 +208,21 @@ window.__ModuleLoader__.load({
       return text.slice(0, 1).toUpperCase();
     }
 
-    function avatarCircle(name, size) {
+    function avatarCircle(name, size, avatar = '') {
+      if (typeof avatar === 'string' && avatar.startsWith('img:')) {
+        return h('img', {
+          src: `${API}/image?id=${encodeURIComponent(avatar.slice(4))}`,
+          alt: '',
+          style: {
+            width: size,
+            height: size,
+            borderRadius: '50%',
+            objectFit: 'cover',
+            border: `1px solid ${COLORS.border}`,
+            flex: '0 0 auto',
+          },
+        });
+      }
       return h('span', {
         style: {
           width: size,
@@ -724,6 +738,7 @@ window.__ModuleLoader__.load({
       const [tagFilter, setTagFilter] = React.useState(null);
       const [sortBy, setSortBy] = React.useState('updated');
       const [configDraft, setConfigDraft] = React.useState(null);
+      const [selectedCards, setSelectedCards] = React.useState([]);
       const fileInputRef = React.useRef(null);
       const backupInputRef = React.useRef(null);
 
@@ -759,6 +774,34 @@ window.__ModuleLoader__.load({
           if (sortBy === 'activations') return (right.activations ?? 0) - (left.activations ?? 0);
           return String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? ''));
         });
+
+      const toggleCardSelection = (id) => setSelectedCards((current) => (
+        current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+      ));
+      const removeSelectedCards = async () => {
+        if (selectedCards.length === 0) return;
+        if (!window.confirm(`删除选中的 ${selectedCards.length} 张卡？`)) return;
+        const result = await act('deleteCards', { cardIds: selectedCards });
+        if (result !== null) {
+          toast(`已删除 ${result.deleted ?? selectedCards.length} 张卡`);
+          setSelectedCards([]);
+        }
+      };
+      const combineSelectedCards = async () => {
+        if (selectedCards.length < 2) {
+          toast('至少选两张卡才能组合');
+          return;
+        }
+        const result = await act('combineCards', { cardIds: selectedCards });
+        if (result !== null) {
+          toast('已生成组合卡，可在卡片列表里查看');
+          setSelectedCards([]);
+        }
+      };
+      const promoteAllDrafts = async () => {
+        const result = await act('promoteDrafts', {});
+        if (result !== null) toast(`已保存 ${result.promoted ?? 0} 张草稿为卡`);
+      };
 
       const pageStyle = {
         height: '100%',
@@ -1015,6 +1058,15 @@ window.__ModuleLoader__.load({
               onDrop: (event) => { void onDropFiles(event); },
             },
               cardsToolbar,
+              selectedCards.length > 0
+                ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('span', { style: { font, fontSize: 11, color: COLORS.muted } }, `已选 ${selectedCards.length} 张`),
+                  h('button', { type: 'button', disabled: busy, style: buttonStyle('danger'), onClick: () => { void removeSelectedCards(); } }, '批量删除'),
+                  selectedCards.length > 1
+                    ? h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: () => { void combineSelectedCards(); } }, '生成组合卡')
+                    : null,
+                  h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => setSelectedCards([]) }, '清空选择'))
+                : null,
               tagChips,
               h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
                 '按内容识别格式，不挑扩展名：文本 / Markdown / JSON / 酒馆卡 PNG / Word / ODT / EPUB / PDF / HTML / RTF，甚至整包 ZIP 都能直接拖进来；所有内容都会先用当前默认模型整理。'),
@@ -1030,6 +1082,8 @@ window.__ModuleLoader__.load({
                       card,
                       isLogin: login?.id === card.id,
                       busy,
+                      selected: selectedCards.includes(card.id),
+                      onToggleSelect: toggleCardSelection,
                       onEdit: (id) => setEditing(id),
                       onExport: (item) => downloadCard(item),
                       onDelete: (item) => removeCard(item),
@@ -1041,6 +1095,8 @@ window.__ModuleLoader__.load({
               ? h('div', { style: { padding: 20, textAlign: 'center', color: COLORS.muted, fontSize: 13, border: `1px dashed ${COLORS.border}` } },
                 '草稿箱是空的。在对话里贴一段人设，让模型生成草稿；多角色插图则把图片发到对话里，让 AI 拆分（persona_split_image），每个角色会成为一条草稿。')
               : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+                  h('button', { type: 'button', disabled: busy, style: buttonStyle('ghost'), onClick: () => { void promoteAllDrafts(); } }, '全部保存为卡')),
                 drafts.map((draft) => draftRow(draft, busy, (draftId) => {
                   void act('loginDraft', { cardId: draftId }).then((result) => {
                     if (result !== null) toast('已保存并挂载');
@@ -1266,6 +1322,8 @@ window.__ModuleLoader__.load({
                 content: entry.content ?? '',
               })),
               options: { examples: card.options?.examples ?? 'once', opening: card.options?.opening ?? 'context' },
+              sources: Array.isArray(card.sources) ? card.sources : [],
+              source: card.source ?? {},
             });
           })
           .catch((caught) => { if (alive) setError(String(caught?.message ?? caught)); });
@@ -1349,6 +1407,25 @@ window.__ModuleLoader__.load({
               },
             }, `注入约 ${preview.chars} 字符${preview.truncated ? '（会截断）' : ''} · 设定命中 ${preview.loreSelected ?? 0}/${preview.loreTotal ?? 0}`)
             : null,
+          !isNew
+            ? h('button', {
+              type: 'button',
+              disabled: saving,
+              style: buttonStyle('ghost'),
+              onClick: async () => {
+                setSaving(true);
+                setError(null);
+                const result = await act('enrichCard', { cardId });
+                setSaving(false);
+                if (result === null) {
+                  setError(getSnapshot().error ?? '联网补全失败');
+                  return;
+                }
+                toast(`联网补全：${Array.isArray(result.enrichment?.added) ? result.enrichment.added.length : 0} 个分节、${result.enrichment?.loreAdded ?? 0} 条设定`);
+                onClose(true);
+              },
+            }, '联网补全')
+            : null,
           h('button', { type: 'button', disabled: saving, style: buttonStyle('primary'), onClick: save },
             saving ? '保存中…' : isNew ? '创建' : '保存')),
 
@@ -1428,6 +1505,19 @@ window.__ModuleLoader__.load({
                   onChange: (event) => patchLore(index, { content: event.target.value }),
                   style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
                 })))),
+            (Array.isArray(draft.sources) && draft.sources.length > 0)
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, borderTop: `1px solid ${COLORS.border}`, paddingTop: 10 } },
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  `来源（${draft.sources.length}）${draft.source?.work ? ` · 作品：${draft.source.work}` : ''}`),
+                ...draft.sources.map((source, index) => h('a', {
+                  key: index,
+                  href: source.url,
+                  target: '_blank',
+                  rel: 'noreferrer',
+                  style: { font, fontSize: 11, color: COLORS.text, wordBreak: 'break-all' },
+                }, source.title ? `${source.title} — ${source.url}` : source.url)))
+              : null,
+
             h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap' } },
               field('示例对话注入', h('select', {
                 value: draft.options.examples,
@@ -1489,7 +1579,7 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsCard(props) {
-      const { card, isLogin, busy, onEdit, onExport, onDelete } = props;
+      const { card, isLogin, busy, onEdit, onExport, onDelete, selected, onToggleSelect } = props;
       return h('div', {
         style: {
           border: `1px solid ${isLogin ? COLORS.borderStrong : COLORS.border}`,
@@ -1504,7 +1594,13 @@ window.__ModuleLoader__.load({
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-        avatarCircle(card.name, 30),
+        h('input', {
+          type: 'checkbox',
+          checked: selected === true,
+          onChange: () => onToggleSelect?.(card.id),
+          title: '选择这张卡',
+        }),
+        avatarCircle(card.name, 30, card.avatar),
         h('span', { style: { font, fontWeight: 600, color: COLORS.text } }, card.name),
         isLogin ? smallLabel('已挂载', COLORS.success) : null),
       card.description ? h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, card.description) : null,

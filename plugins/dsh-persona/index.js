@@ -160,6 +160,7 @@ function cardSummary(card, stats) {
     name: card.name,
     description: card.description ?? '',
     tags: Array.isArray(card.tags) ? card.tags : [],
+    avatar: card.avatar ?? '',
     activations: stats[card.id]?.activations ?? 0,
     lastActivatedAt: stats[card.id]?.lastActivatedAt ?? null,
     examples: card.options?.examples ?? 'once',
@@ -209,6 +210,7 @@ function buildState(deps, sessionId) {
         name: loginCard.name,
         description: loginCard.description ?? '',
         tags: Array.isArray(loginCard.tags) ? loginCard.tags : [],
+        avatar: loginCard.avatar ?? '',
       }
       : null,
     loginAt: state.updatedAt,
@@ -290,8 +292,8 @@ export async function aiSplitCard(ctx, store, inspection, meta) {
   // Phase 1: light outline (background + character list). Deliberately small so
   // the reply can never be cut by the output-token limit.
   const outlineSystem = [
-    '你是一个多角色酒馆卡拆分器。读取卡内记录，识别世界背景和所有可扮演角色，输出严格 JSON：',
-    '{"background":"世界背景摘要，最多500字","characters":[{"name":"中文角色名","summary":"一句话"}]}',
+    '你是一个多角色酒馆卡拆分器。读取卡内记录，识别世界背景、所属作品和所有可扮演角色，输出严格 JSON：',
+    '{"background":"世界背景摘要，最多500字","work":"所属作品（未知留空）","characters":[{"name":"中文角色名","summary":"一句话"}]}',
     '规则：只用记录里的信息；世界/规则/变量条目不是角色；角色名优先用条目关键词；最多16个角色；只输出 JSON。',
   ].join('\n');
   const candidates = Array.isArray(inspection.characterNames) && inspection.characterNames.length > 0
@@ -310,6 +312,7 @@ export async function aiSplitCard(ctx, store, inspection, meta) {
     return { ok: false, message: `AI 没有返回可解析的角色清单（${String(outlineText ?? '').length} 字符）：${preview}` };
   }
   const background = typeof outline.background === 'string' ? outline.background.trim() : '';
+  const work = typeof outline.work === 'string' ? outline.work.trim() : '';
   // Card-recorded candidate names are authoritative (deterministic); the AI
   // outline only fills in when the book carries no named character entries.
   const recordedNames = Array.isArray(inspection.characterNames) ? inspection.characterNames : [];
@@ -406,7 +409,7 @@ export async function aiSplitCard(ctx, store, inspection, meta) {
         mode: 'strict',
         sections,
         lore,
-        source: { kind: 'ai-split', name: meta?.filename ?? '', raw: JSON.stringify({ background }) },
+        source: { kind: 'ai-split', name: meta?.filename ?? '', raw: JSON.stringify({ background }), work },
       });
       drafts.push({ draftId: draft.draftId, name });
     } catch {
@@ -477,13 +480,16 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
       content: content.slice(0, 1200),
     });
   }
+  const work = typeof parsed.work === 'string' ? parsed.work.trim() : '';
   const card = store.createCard({
     name: name.slice(0, 80),
     description: typeof parsed.description === 'string' ? parsed.description.trim().slice(0, 200) : '',
     tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 12) : ['AI 整理'],
+    avatar: typeof meta?.avatar === 'string' ? meta.avatar : '',
+    sources: Array.isArray(meta?.sources) ? meta.sources : [],
     sections,
     lore,
-    source: { type: 'ai', origin: meta?.filename ?? '' },
+    source: { type: 'ai', origin: meta?.filename ?? '', work },
   });
   store.appendAudit({ type: 'ai-normalize', cardId: card.id, filename: meta?.filename ?? '' });
   const hints = {
@@ -640,9 +646,129 @@ export async function aiEnrichCard(ctx, store, card, hints) {
     if (lore.length - card.lore.length >= 3) break;
   }
   if (added.length === 0 && lore.length === card.lore.length) return { ok: false, reason: 'nothing-added' };
-  store.updateCard(card.id, { sections, lore, options: card.options, description: card.description, tags: card.tags });
+  const mergedSources = [...(card.sources ?? [])];
+  for (const source of sources) {
+    if (source.url.length > 0) mergedSources.push({ url: source.url, title: source.title, via: 'web' });
+  }
+  const seenUrls = new Set();
+  const finalSources = mergedSources.filter((source) => {
+    if (source.url.length === 0 || seenUrls.has(source.url)) return false;
+    seenUrls.add(source.url);
+    return true;
+  });
+  store.updateCard(card.id, { sections, lore, options: card.options, description: card.description, tags: card.tags, sources: finalSources });
   store.appendAudit({ type: 'web-enrich', cardId: card.id, sections: added, lore: lore.length - card.lore.length, sources: [...usedSources].slice(0, 5) });
-  return { ok: true, added, loreAdded: lore.length - card.lore.length, sources: [...usedSources].slice(0, 5) };
+  return { ok: true, added, loreAdded: lore.length - card.lore.length, sources: finalSources.slice(0, 8) };
+}
+
+/**
+ * Combine several cards into one ensemble card: each character keeps their own
+ * voice, the model writes the shared scene and switching rules. Used by the
+ * "生成组合卡" action; no login is performed.
+ * @param {any} ctx Host context.
+ * @param {PersonaStore} store persona store.
+ * @param {string[]} cardIds source cards.
+ * @returns {Promise<{ ok: boolean, card?: Record<string, any>, message?: string }>}
+ */
+export async function combineCards(ctx, store, cardIds) {
+  const cards = cardIds.map((id) => store.getCard(id)).filter((card) => card !== null);
+  if (cards.length < 2) return { ok: false, message: '至少需要两张有效卡' };
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型' };
+  }
+  const digest = cards.slice(0, 6).map((card) => ({
+    name: card.name,
+    description: card.description,
+    identity: (card.sections?.identity ?? '').slice(0, 900),
+    personality: (card.sections?.personality ?? '').slice(0, 700),
+    style: (card.sections?.style ?? '').slice(0, 500),
+    lore: (card.lore ?? []).map((entry) => entry.title).slice(0, 8),
+  }));
+  const system = [
+    '你是一个多人组合卡编辑器。把给定的多张人格卡合成一张「多人组合卡」，供一个角色扮演者同时扮演这些角色。',
+    '要求：',
+    '1. 保留每个角色原本的身份、性格、语言风格与关系，不改变、不混同；',
+    '2. identity 里逐个介绍每个角色与彼此关系；personality 分角色描述；style 写明如何区分他们的说话方式与切换规则；',
+    '3. boundaries 写共同禁忌与角色间不可越界之处；opening 可选一段多人场景；',
+    '4. lore 为每个角色留一条关键词条目（keys 用角色名），可再加一条共享世界背景；',
+    '5. 只使用给定卡片的信息，不编造；identity 最多 800 字，其它分节最多 400 字，lore 最多 3 条。',
+    '输出严格 JSON：{"name":"组合：A / B","description":"一句话","identity":"...","personality":"...","style":"...","boundaries":"...","opening":"...","lore":[{"title":"...","keys":["..."],"content":"..."}]}',
+  ].join('\n');
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, `=== 卡库 ===\n${JSON.stringify(digest).slice(0, 20000)}\n\n=== 输出 ===\n只输出 JSON。`, 6144);
+  } catch (error) {
+    return { ok: false, message: `AI 调用失败：${String(error?.message ?? error)}` };
+  }
+  const parsed = parseJsonLoose(reply);
+  if (parsed === null || typeof parsed.identity !== 'string' || parsed.identity.trim().length === 0) {
+    const preview = String(reply ?? '').replace(/\s+/g, ' ').slice(0, 240);
+    return { ok: false, message: `AI 没有返回可解析的组合卡（${String(reply ?? '').length} 字符）：${preview}` };
+  }
+  const sections = {};
+  for (const key of ['identity', 'personality', 'style', 'boundaries', 'opening']) {
+    if (typeof parsed[key] === 'string' && parsed[key].trim().length > 0) sections[key] = parsed[key].trim();
+  }
+  const lore = [];
+  for (const entry of Array.isArray(parsed.lore) ? parsed.lore : []) {
+    const content = typeof entry?.content === 'string' ? entry.content.trim() : '';
+    if (content.length === 0) continue;
+    const keys = Array.isArray(entry.keys) ? entry.keys.map(String).map((key) => key.trim()).filter(Boolean).slice(0, 12) : [];
+    lore.push({
+      title: (typeof entry.title === 'string' && entry.title.trim().length > 0 ? entry.title.trim() : '角色').slice(0, 80),
+      keys,
+      mode: keys.length > 0 ? 'keyword' : 'always',
+      content: content.slice(0, 1000),
+    });
+  }
+  const mergedSources = [];
+  const seen = new Set();
+  for (const card of cards) {
+    for (const source of card.sources ?? []) {
+      if (source.url.length === 0 || seen.has(source.url)) continue;
+      seen.add(source.url);
+      mergedSources.push(source);
+    }
+  }
+  const name = (typeof parsed.name === 'string' && parsed.name.trim().length > 0 ? parsed.name.trim() : `组合：${cards.map((card) => card.name).join(' / ')}`).slice(0, 80);
+  const card = store.createCard({
+    name,
+    description: typeof parsed.description === 'string' ? parsed.description.trim().slice(0, 200) : '',
+    tags: ['组合卡'],
+    sections,
+    lore,
+    sources: mergedSources,
+    source: { type: 'combine', origin: cards.map((source) => source.name).join('、') },
+  });
+  store.appendAudit({ type: 'combine-cards', cardId: card.id, sources: cardIds.slice(0, 8) });
+  return { ok: true, card };
+}
+
+/**
+ * Promote one draft to a card; when the split recorded a work, complete it from
+ * the web before returning (one character at a time, on promotion).
+ * @param {{ ctx: any, store: PersonaStore }} deps
+ * @param {PersonaStore} store
+ * @param {string} draftId
+ * @param {{ login?: boolean }} options
+ */
+async function promoteWithEnrichment(deps, store, draftId, options = {}) {
+  const promoted = store.promoteDraft(draftId);
+  let enrichment = null;
+  if (store.config().enrichFromWeb !== false && typeof promoted.source?.work === 'string' && promoted.source.work.length > 0) {
+    const card = store.getCard(promoted.id) ?? promoted;
+    enrichment = await aiEnrichCard(deps.ctx, store, card, {
+      subject: promoted.name,
+      work: promoted.source.work,
+      needsSupplement: true,
+      searchQueries: [],
+    });
+  }
+  if (options.login === true) store.setGlobal(promoted.id);
+  return { promoted, enrichment };
 }
 
 /**
@@ -668,6 +794,15 @@ async function importOne(deps, extraction, filename, options) {
   }
   let inspection = null;
   if (sourceText !== null) inspection = deps.store.inspectSillyTavern(sourceText);
+  let avatar = '';
+  if (isPng) {
+    try {
+      const saved = deps.store.saveImage({ data: extraction.bytes, filename });
+      avatar = `img:${saved.id}`;
+    } catch {
+      /* avatar is optional */
+    }
+  }
   let aiWarning = null;
   if (aiEnabled && sourceText !== null) {
     if (inspection !== null && inspection.groupLike) {
@@ -678,7 +813,7 @@ async function importOne(deps, extraction, filename, options) {
       aiWarning = split.message ?? 'AI 拆卡失败';
     } else {
       const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
-      const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename });
+      const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename, avatar, sources: [] });
       if (normalized.ok === true) {
         let enrichment = null;
         if (deps.store.config().enrichFromWeb !== false) {
@@ -709,6 +844,13 @@ async function importOne(deps, extraction, filename, options) {
     return { status: 400, error: 'import-failed', message: String(error?.message ?? error) };
   }
   if (login) deps.store.setGlobal(result.card.id);
+  if (avatar.length > 0 && (result.card.avatar ?? '').length === 0) {
+    try {
+      deps.store.updateCard(result.card.id, { avatar });
+    } catch {
+      /* avatar is optional */
+    }
+  }
   return {
     imported: { id: result.card.id, name: result.card.name, format: result.format, png: result.png === true },
     ...(aiWarning === null ? {} : { aiWarning }),
@@ -788,13 +930,67 @@ async function applyAction(deps, body) {
     }
     case 'loginDraft': {
       if (cardId === undefined || !store.hasDraft(cardId)) return { ok: false, error: 'draft-not-found' };
-      const card = store.promoteDraft(cardId);
-      store.setGlobal(card.id);
+      const outcome = await promoteWithEnrichment(deps, store, cardId, { login: true });
+      resultExtra = outcome.enrichment?.ok === true ? { enrichment: outcome.enrichment } : null;
       break;
     }
     case 'promoteDraft': {
       if (cardId === undefined || !store.hasDraft(cardId)) return { ok: false, error: 'draft-not-found' };
-      store.promoteDraft(cardId);
+      const outcome = await promoteWithEnrichment(deps, store, cardId, { login: false });
+      resultExtra = outcome.enrichment?.ok === true ? { enrichment: outcome.enrichment } : { enrichmentSkipped: outcome.enrichment?.reason };
+      break;
+    }
+    case 'deleteCards': {
+      const ids = Array.isArray(body.cardIds) ? [...new Set(body.cardIds.filter(isSafeCardId))].slice(0, 100) : [];
+      if (ids.length === 0) return { ok: false, error: 'empty-selection' };
+      let deleted = 0;
+      for (const id of ids) {
+        if (!store.hasPersona(id)) continue;
+        store.deleteCard(id);
+        deleted += 1;
+      }
+      resultExtra = { deleted };
+      break;
+    }
+    case 'promoteDrafts': {
+      const requested = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
+      const ids = requested.length > 0 ? requested : store.listDrafts().map((draft) => draft.id);
+      let promoted = 0;
+      for (const id of ids.slice(0, 50)) {
+        if (!store.hasDraft(id)) continue;
+        try {
+          store.promoteDraft(id);
+          promoted += 1;
+        } catch {
+          /* one bad draft must not stop the batch */
+        }
+      }
+      resultExtra = { promoted };
+      break;
+    }
+    case 'combineCards': {
+      const ids = Array.isArray(body.cardIds) ? [...new Set(body.cardIds.filter(isSafeCardId))] : [];
+      if (ids.length < 2) return { ok: false, error: 'need-two-cards', message: '至少选两张卡' };
+      const combined = await combineCards(deps.ctx, store, ids);
+      if (combined.ok !== true) return combined;
+      resultExtra = { createdCardId: combined.card.id };
+      break;
+    }
+    case 'enrichCard': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      const card = store.getCard(cardId);
+      const work = typeof card.source?.work === 'string' ? card.source.work : '';
+      if (work.length === 0) {
+        return { ok: false, error: 'no-work', message: '这张卡没有记录所属作品，无法联网检索；可以重新导入让它识别作品，或手动补 source.work' };
+      }
+      const enrichment = await aiEnrichCard(deps.ctx, store, card, {
+        subject: card.name,
+        work,
+        needsSupplement: true,
+        searchQueries: [],
+      });
+      if (enrichment.ok !== true) return { ok: false, error: 'enrich-failed', message: enrichment.reason ?? '补全失败' };
+      resultExtra = { enrichment };
       break;
     }
     case 'saveCard': {
@@ -869,6 +1065,8 @@ function publicCard(card) {
     name: card.name,
     description: card.description ?? '',
     tags: Array.isArray(card.tags) ? card.tags : [],
+    avatar: card.avatar ?? '',
+    sources: Array.isArray(card.sources) ? card.sources : [],
     options: card.options ?? { examples: 'once', opening: 'context' },
     source: card.source ?? null,
     createdAt: card.createdAt ?? null,

@@ -157,7 +157,7 @@ function epubToText(bytes, entries) {
  */
 function pdfToText(bytes) {
   const raw = bytes.toString('latin1');
-  const pieces = [];
+  const streams = [];
   const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let match;
   while ((match = streamRe.exec(raw)) !== null) {
@@ -167,17 +167,77 @@ function pdfToText(bytes) {
     } catch {
       /* uncompressed stream: keep as-is */
     }
-    pieces.push(pdfContentToText(chunk.toString('latin1')));
+    streams.push(chunk.toString('latin1'));
   }
-  const text = pieces.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  const cmap = buildPdfCMap(streams);
+  const text = streams.map((content) => pdfContentToText(content, cmap))
+    .join('\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   if (text.length < 20) {
     throw new Error('PDF 里没有可提取的文本（可能是扫描件或 CID 字体），请先转成 Word/纯文本再导入');
   }
   return text;
 }
 
-/** @param {string} content @returns {string} */
-function pdfContentToText(content) {
+/**
+ * Build a global glyph→Unicode map from PDF `/ToUnicode` CMaps. A single map
+ * across fonts is enough for text import; collisions are rare in practice.
+ * @param {string[]} streams inflated stream contents.
+ * @returns {Map<string, string>}
+ */
+function buildPdfCMap(streams) {
+  const map = new Map();
+  const decodeUnicode = (hex) => {
+    const bytes = Buffer.from(hex, 'hex');
+    if (bytes.length === 0) return '';
+    if (bytes.length % 2 === 0) {
+      const swapped = Buffer.from(bytes);
+      swapped.swap16();
+      return swapped.toString('utf16le');
+    }
+    return String.fromCharCode(bytes[0]);
+  };
+  for (const content of streams) {
+    const bfcharRe = /beginbfchar([\s\S]*?)endbfchar/g;
+    let bfchar;
+    while ((bfchar = bfcharRe.exec(content)) !== null) {
+      const pairRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g;
+      let pair;
+      while ((pair = pairRe.exec(bfchar[1])) !== null) {
+        map.set(pair[1].toUpperCase(), decodeUnicode(pair[2]));
+      }
+    }
+    const rangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
+    let range;
+    while ((range = rangeRe.exec(content)) !== null) {
+      const lineRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]*)\])/g;
+      let line;
+      while ((line = lineRe.exec(range[1])) !== null) {
+        const start = Number.parseInt(line[1], 16);
+        const end = Number.parseInt(line[2], 16);
+        const width = line[1].length;
+        if (line[3] !== undefined) {
+          const base = decodeUnicode(line[3]).codePointAt(0) ?? 0;
+          for (let code = start; code <= end && code - start < 512; code += 1) {
+            map.set(code.toString(16).toUpperCase().padStart(width, '0'), String.fromCodePoint(base + code - start));
+          }
+        } else {
+          const targets = [...line[4].matchAll(/<([0-9A-Fa-f]+)>/g)].map((item) => item[1]);
+          targets.forEach((hex, index) => {
+            if (start + index > end) return;
+            map.set((start + index).toString(16).toUpperCase().padStart(width, '0'), decodeUnicode(hex));
+          });
+        }
+      }
+    }
+  }
+  return map;
+}
+
+/** @param {string} content @param {Map<string, string>} cmap @returns {string} */
+function pdfContentToText(content, cmap) {
   let out = '';
   const tokenRe = /\((?:\\[\s\S]|[^\\()])*\)|<[0-9A-Fa-f\s]+>|\[[^\]]*\]\s*(?:TJ|'|")|T\*|Td|TD|ET/g;
   let match;
@@ -185,6 +245,15 @@ function pdfContentToText(content) {
     const token = match[0];
     if (token.startsWith('(')) {
       out += pdfLiteral(token.slice(1, -1));
+    } else if (token.startsWith('<')) {
+      const hex = token.slice(1, -1).replace(/\s+/g, '');
+      if (hex.length > 0 && hex.length % 4 === 0) {
+        let decoded = '';
+        for (let index = 0; index < hex.length; index += 4) {
+          decoded += cmap.get(hex.slice(index, index + 4).toUpperCase()) ?? '';
+        }
+        out += decoded;
+      }
     } else if (token.startsWith('[')) {
       const inner = token.replace(/\s*(?:TJ|'|")\s*$/, '');
       const stringRe = /\((?:\\[\s\S]|[^\\()])*\)/g;

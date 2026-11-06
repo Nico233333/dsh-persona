@@ -92,6 +92,32 @@ function normalizeLoreEntry(entry) {
  * @param {any} input parsed JSON.
  * @returns {Record<string, any>|null}
  */
+/**
+ * Normalize a card's web/import source list (stored as a JSON scalar to keep
+ * the frontmatter parser simple).
+ * @param {unknown} value
+ * @returns {Array<{ url: string, title: string, via: string }>}
+ */
+function normalizeSourceList(value) {
+  let list = value;
+  if (typeof value === 'string') {
+    try {
+      list = JSON.parse(value);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => ({
+      url: clampString(item?.url),
+      title: clampString(item?.title),
+      via: clampString(item?.via),
+    }))
+    .filter((item) => item.url.length > 0 || item.title.length > 0)
+    .slice(0, 20);
+}
+
 function mapSillyTavernCard(input) {
   const data = input?.data !== undefined && input?.data !== null && typeof input.data === 'object' ? input.data : input;
   if (data === null || typeof data !== 'object') return null;
@@ -395,7 +421,8 @@ export class PersonaStore {
       },
       createdAt: clampString(meta.createdAt) || null,
       updatedAt: clampString(meta.updatedAt) || null,
-      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin) },
+      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin), work: clampString(source.work) },
+      sources: normalizeSourceList(meta.sources),
       extraction: extraction !== null && typeof extraction === 'object'
         ? {
           mode: extraction.mode === 'augment' ? 'augment' : 'strict',
@@ -552,13 +579,14 @@ export class PersonaStore {
       name,
       description: clampString(payload.description).trim(),
       tags: toStringArray(payload.tags),
-      avatar: '',
+      avatar: clampString(payload.avatar),
       enabled: true,
       draft: true,
       options: { examples: 'once', opening: 'context' },
       createdAt: now,
       updatedAt: now,
-      source: { type: clampString(source.kind) || 'text', origin: clampString(source.name) },
+      source: { type: clampString(source.kind) || 'text', origin: clampString(source.name), work: clampString(source.work) },
+      sources: normalizeSourceList(source.sources),
       extraction: { mode, inferred: mode === 'augment' ? toStringArray(payload.inferred) : [], at: now },
       sections,
       lore,
@@ -630,7 +658,7 @@ export class PersonaStore {
       name: name.slice(0, 80),
       description: clampString(payload?.description).trim(),
       tags: toStringArray(payload?.tags).map((tag) => tag.trim()).filter((tag) => tag.length > 0).slice(0, 12),
-      avatar: '',
+      avatar: clampString(payload?.avatar),
       enabled: true,
       draft: false,
       options: {
@@ -639,7 +667,8 @@ export class PersonaStore {
       },
       createdAt: now,
       updatedAt: now,
-      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin) },
+      source: { type: clampString(source.type) || 'native', origin: clampString(source.origin), work: clampString(source.work) },
+      sources: normalizeSourceList(payload?.sources),
       extraction: null,
       sections,
       lore,
@@ -976,6 +1005,9 @@ export class PersonaStore {
       ...card,
       name: clampString(patch.name).trim() || card.name,
       description: patch.description === undefined ? card.description : clampString(patch.description).trim(),
+      avatar: patch.avatar === undefined ? card.avatar : clampString(patch.avatar),
+      sources: patch.sources === undefined ? card.sources ?? [] : normalizeSourceList(patch.sources),
+      source: { ...(card.source ?? {}), ...(patch.source ?? {}) },
       tags: patch.tags === undefined ? card.tags : toStringArray(patch.tags),
       lore: patch.lore === undefined
         ? card.lore

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, selectLore } from './lib/cards.js';
-import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard } from './index.js';
+import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards } from './index.js';
 import { extractDocxText } from './lib/docx.js';
 import { extractDocument } from './lib/ingest.js';
 
@@ -574,6 +574,69 @@ source:
   check('web enrichment cites source', enrichedCard.lore.some((entry) => entry.title === '补充：出身' && entry.content.includes('https://example.com/wiki')));
   const skipped = await aiEnrichCard(enrichCtx, store, thinCard, { subject: '网络补全角色', work: '', needsSupplement: false, searchQueries: [] });
   check('web enrichment skipped for original character', skipped.ok === false && skipped.reason === 'not-needed');
+
+  // CID fonts: PDF /ToUnicode CMaps decode hex glyphs into readable text.
+  const cmapPdf = Buffer.from([
+    '%PDF-1.4',
+    '1 0 obj<</Length 60>>',
+    'stream',
+    'beginbfchar',
+    '<0056> <4F60>',
+    '<0065> <597D>',
+    'endbfchar',
+    'endstream',
+    'endobj',
+    '2 0 obj<</Length 80>>',
+    'stream',
+    `BT /F1 12 Tf ${'<00560065>'.repeat(10)} Tj ET`,
+    'endstream',
+    'endobj',
+    '%%EOF',
+  ].join('\n'), 'latin1');
+  const cmapDoc = extractDocument(cmapPdf);
+  check('pdf cmap extraction', cmapDoc.kind === 'text' && cmapDoc.text.includes('你好'), JSON.stringify(cmapDoc).slice(0, 120));
+
+  // Card sources / work / avatar survive the frontmatter roundtrip.
+  const sourceCard = store.createCard({
+    name: '来源持久化测试',
+    sections: { identity: '来源测试。' },
+    avatar: 'img-test',
+    sources: [{ url: 'https://example.com/a', title: '示例来源', via: 'web' }],
+    source: { type: 'ai', work: '测试作品' },
+  });
+  const reloadedSourceCard = store.getCard(sourceCard.id);
+  check('card sources persisted', reloadedSourceCard.sources.length === 1
+    && reloadedSourceCard.source.work === '测试作品' && reloadedSourceCard.avatar === 'img-test', JSON.stringify(reloadedSourceCard.source));
+
+  // Multi-character combination card (one model call, no login).
+  const comboA = store.createCard({ name: '组合甲', sections: { identity: '甲，活泼。', personality: '吵。' }, lore: [] });
+  const comboB = store.createCard({ name: '组合乙', sections: { identity: '乙，安静。', personality: '静。' }, lore: [] });
+  const combineJson = JSON.stringify({
+    name: '组合：组合甲 / 组合乙',
+    description: '两个人一起出现',
+    identity: '甲和乙是搭档。',
+    personality: '甲活泼，乙安静。',
+    style: '按名字切换语气。',
+    boundaries: '不混同两人。',
+    opening: '两人同时看向你。',
+    lore: [{ title: '组合甲', keys: ['组合甲'], content: '甲喜欢说话。' }],
+  });
+  const combineCtx = {
+    get(name) {
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-model' }) };
+      if (name === 'llm') {
+        return {
+          async *stream() {
+            yield { type: 'text-delta', index: 0, text: combineJson };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const combined = await combineCards(combineCtx, store, [comboA.id, comboB.id]);
+  check('combine cards ok', combined.ok === true && combined.card.tags.includes('组合卡') && combined.card.name.startsWith('组合：'), JSON.stringify(combined).slice(0, 140));
+  check('combine cards sections', combined.card.sections.style.includes('切换') && combined.card.lore.some((entry) => entry.title === '组合甲'));
 
   // createCard / deleteCard; deleting the logged-in card clears the login.
   const created = store.createCard({

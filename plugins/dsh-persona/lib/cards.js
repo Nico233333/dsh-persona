@@ -285,6 +285,8 @@ export function serializeCard(card) {
   lines.push('source:');
   lines.push(`  type: ${yamlScalar(source.type ?? 'native')}`);
   lines.push(`  origin: ${yamlScalar(source.origin ?? '')}`);
+  lines.push(`  work: ${yamlScalar(source.work ?? '')}`);
+  lines.push(`sources: ${yamlScalar(JSON.stringify(Array.isArray(card.sources) ? card.sources : []))}`);
   lines.push('---', '');
 
   const sections = card.sections ?? {};
