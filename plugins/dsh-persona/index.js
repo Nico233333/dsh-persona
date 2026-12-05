@@ -319,6 +319,9 @@ export async function keepStory(deps, sessionId, cards, events, replies) {
     '你是角色扮演的剧情记录员。根据最近的对话，更新剧情状态，严格输出 JSON：',
     '{"summary":"前情提要：合并旧提要与新进展，第三人称，最多400字","characters":{"角色名":{"affection":0-100,"trust":0-100,"mood":"一个词","location":"所在地点","scene":"可选情境之一，或空字符串","vars":{"自定义状态":"值"},"memories":["这个角色从最近对话里新记住的、关于用户或两人关系的具体事实，每条一句，最多3条，已经记得的不要重复"]}},"userTitles":["用户在剧情中新获得的身份或头衔，没有就空数组"]}',
     `用户的名字是「${userName}」。好感与信任按剧情逐步变化，单次一般不超过 ±10；没有变化就保持原值。只依据对话内容，不要编造。只输出 JSON。`,
+    ...(config.growth ? [
+      '另外，如果最近的剧情让某个角色发生了持久的变化（性格软化、关系转变、新的经历或近况），可以在该角色下给出 "growth":[{"section":"personality|identity|style|scenario|boundaries|reminder","text":"建议追加到人设该分节的一句话","reason":"剧情依据，一句话"}]，最多2条；只写真正持久的变化，日常情绪波动不算，没有就不要给。',
+    ] : []),
   ].join('\n');
   const prompt = [
     `=== 角色 ===\n${roster}`,
@@ -342,6 +345,7 @@ export async function keepStory(deps, sessionId, cards, events, replies) {
   }
   const states = {};
   let memories = 0;
+  let proposals = 0;
   const characters = parsed.characters !== null && typeof parsed.characters === 'object' ? parsed.characters : {};
   for (const [name, entry] of Object.entries(characters)) {
     const card = byName.get(name) ?? byName.get(String(name).split(/[（(]/u)[0].trim()) ?? (cards.length === 1 ? cards[0] : undefined);
@@ -357,6 +361,9 @@ export async function keepStory(deps, sessionId, cards, events, replies) {
     if (config.memory && Array.isArray(entry.memories)) {
       memories += stories.addMemories(card.id, entry.memories.map(String).slice(0, 3), { sessionId, replies });
     }
+    if (config.growth && Array.isArray(entry.growth)) {
+      proposals += stories.addProposals(card.id, entry.growth.slice(0, 2), { sessionId });
+    }
   }
   stories.applyKeeper(sessionId, {
     summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
@@ -364,7 +371,55 @@ export async function keepStory(deps, sessionId, cards, events, replies) {
     userTitles: Array.isArray(parsed.userTitles) ? parsed.userTitles.map(String).slice(0, 4) : [],
     keptAt: replies,
   });
-  return { ok: true, memories };
+  return { ok: true, memories, proposals };
+}
+
+/**
+ * Accept or reject one growth suggestion. Accepting appends the sentence to
+ * its section through the normal save path, so the previous version is
+ * archived (labelled with the reason) and can be restored from the timeline.
+ * @param {{ store: PersonaStore, stories: StoryStore }} deps
+ * @param {string} cardId
+ * @param {string} proposalId
+ * @param {boolean} accept
+ * @param {string} [text] edited sentence, when the user changed it.
+ */
+export function resolveGrowth(deps, cardId, proposalId, accept, text) {
+  const { store, stories } = deps;
+  const card = store.getCard(cardId);
+  if (card === null) throw new Error('卡片不存在');
+  const proposal = stories.proposals(cardId).find((item) => item.id === proposalId);
+  if (proposal === undefined) throw new Error('这条建议不存在');
+  if (proposal.status !== 'pending') throw new Error('这条建议已经处理过');
+  if (!accept) return stories.resolveProposal(cardId, proposalId, 'rejected');
+  const sentence = typeof text === 'string' && text.trim().length > 0 ? text.trim().slice(0, 400) : proposal.text;
+  const current = String(card.sections?.[proposal.section] ?? '').trim();
+  store.updateCard(cardId, {
+    sections: { ...(card.sections ?? {}), [proposal.section]: current.length > 0 ? `${current}\n${sentence}` : sentence },
+  }, { label: `成长：${proposal.reason || sentence}`.slice(0, 120) });
+  return stories.resolveProposal(cardId, proposalId, 'accepted');
+}
+
+/**
+ * One character's timeline: saved versions (each restorable), growth
+ * suggestions decided, and memories, newest first.
+ * @param {{ store: PersonaStore, stories: StoryStore }} deps
+ * @param {string} cardId
+ */
+export function cardTimeline(deps, cardId) {
+  const { store, stories } = deps;
+  const events = [];
+  for (const version of store.listHistory(cardId)) {
+    const epoch = Number.parseInt(version.at, 10);
+    events.push({ kind: 'version', at: Number.isFinite(epoch) ? new Date(epoch).toISOString() : '', version: version.at, label: version.label ? `${version.label}（这是之前的版本）` : '手动保存前的版本' });
+  }
+  for (const item of stories.proposals(cardId)) {
+    events.push({ kind: `growth-${item.status}`, at: item.decidedAt ?? item.at, label: item.text, reason: item.reason, section: item.section, id: item.id });
+  }
+  for (const item of stories.memories(cardId)) {
+    events.push({ kind: 'memory', at: item.at, label: item.text, pinned: item.pinned, id: item.id });
+  }
+  return events.sort((a, b) => String(b.at).localeCompare(String(a.at)));
 }
 
 /**
@@ -1448,7 +1503,7 @@ async function applyAction(deps, body) {
       if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
       const kept = await deps.storyRuntime.keep(sessionId);
       if (kept.ok !== true) return { ok: false, error: 'keep-failed', message: kept.message ?? '整理失败' };
-      resultExtra = { story: deps.storyRuntime.view(sessionId), memoriesAdded: kept.memories ?? 0 };
+      resultExtra = { story: deps.storyRuntime.view(sessionId), memoriesAdded: kept.memories ?? 0, proposalsAdded: kept.proposals ?? 0 };
       break;
     }
     case 'addMemory': {
@@ -1489,6 +1544,21 @@ async function applyAction(deps, body) {
       const branched = await deps.storyRuntime.branch(sessionId, atSeq);
       if (branched.ok !== true) return { ok: false, error: 'branch-failed', message: branched.message };
       resultExtra = { branchSessionId: branched.childId, story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'resolveGrowth': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      try {
+        resolveGrowth(deps, cardId, typeof body.proposalId === 'string' ? body.proposalId : '', body.accept === true, body.text);
+      } catch (error) {
+        return { ok: false, error: 'growth-failed', message: String(error?.message ?? error) };
+      }
+      resultExtra = sessionId === undefined ? { timeline: cardTimeline(deps, cardId) } : { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'setCardUser': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      resultExtra = { cardUser: deps.stories.setCardUser(cardId, { name: body.name, persona: body.persona }) };
       break;
     }
     case 'createFromIdea': {
@@ -1865,6 +1935,20 @@ async function handleRequest(deps, req, res) {
         return;
       }
       sendJson(res, 200, { ok: true, story: deps.storyRuntime.view(sessionId) });
+      return;
+    }
+    if (rest === '/timeline' || rest === '/timeline/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        timeline: cardTimeline(deps, id),
+        pending: deps.stories.proposals(id).filter((item) => item.status === 'pending'),
+        cardUser: deps.stories.cardUser(id),
+      });
       return;
     }
     if (rest === '/memories' || rest === '/memories/') {

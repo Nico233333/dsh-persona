@@ -27,6 +27,18 @@ All notable changes to **dsh-persona**. The format follows
     `sessionController.fork` and restores the story as it was, hiding
     memories learned later. Native forks are linked by shared message ids.
   - **Your identity per conversation**: name and persona per story.
+- **Dynamic persona**:
+  - **Growth**: the story keeper may suggest lasting changes; the user
+    accepts (appended to the section, previous version archived with the
+    reason) or rejects them, from the story tab or the timeline.
+  - **Situations (情境)**: a card section with `### name` entries switched by
+    keyword, by a state condition, or by hand; one is active at a time.
+  - **Conditional rules (条件表现)**: `- 好感 >= 60：…` lines injected only
+    while their condition holds.
+  - **Per-character identity**: who the user is to one character; a
+    conversation's own identity still wins. Earned titles are added.
+  - **Timeline**: versions (restorable, now 30 kept), growth decisions and
+    memories in one list in the editor.
 
 ## [2.1.0] — unreleased
 

@@ -621,7 +621,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', disabled: busy || !story.live, style: small,
               title: story.config.storyKeeper ? `每 ${story.config.storyEvery} 轮自动整理一次` : '自动整理已关闭',
-              onClick: () => run('keepStory', null, (result) => `剧情已整理${result.memoriesAdded > 0 ? `，新记住 ${result.memoriesAdded} 件事` : ''}`),
+              onClick: () => run('keepStory', null, (result) => `剧情已整理${result.memoriesAdded > 0 ? `，新记住 ${result.memoriesAdded} 件事` : ''}${result.proposalsAdded > 0 ? `，有 ${result.proposalsAdded} 条成长建议待确认` : ''}`),
             }, pending === 'keepStory' ? '整理中…' : '现在整理')),
           h('textarea', {
             value: summary, rows: 3, maxLength: 2000, 'aria-label': '前情提要',
@@ -652,6 +652,15 @@ window.__ModuleLoader__.load({
             dirty
               ? h('div', null, h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: () => run('setStory', { states: { [member.id]: draft } }, `${member.name}的状态已保存`) }, '保存状态'))
               : null,
+            ...member.proposals.map((proposal) => h('div', {
+              key: proposal.id,
+              style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 8px', borderRadius: 6, background: 'rgba(77,107,254,0.08)', fontSize: 12 },
+            },
+            h('span', null, `成长建议：${proposal.text}`),
+            proposal.reason ? h('span', { style: { color: COLORS.muted } }, `依据：${proposal.reason}`) : null,
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), title: '写进人设（旧版本留在时间线里，可恢复）', onClick: () => run('resolveGrowth', { cardId: member.id, proposalId: proposal.id, accept: true }, `${member.name}的人设更新了`) }, '采纳'),
+              h('button', { type: 'button', disabled: busy, style: small, onClick: () => run('resolveGrowth', { cardId: member.id, proposalId: proposal.id, accept: false }) }, '驳回')))),
             h('div', { style: { fontSize: 11, color: COLORS.muted } }, member.memories.length > 0 ? `记得的事（${member.memories.length}）` : '还没有记忆；聊几轮会自动记住，也可以手动添加'),
             ...member.memories.slice().reverse().slice(0, 30).map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 4, alignItems: 'flex-start', fontSize: 12 } },
               h('span', { style: { flex: '1 1 auto' } }, `${item.pinned ? '📌 ' : ''}${item.text}`),
@@ -1825,6 +1834,13 @@ window.__ModuleLoader__.load({
                   }),
                   '角色记忆：跨对话记住关于你的事（按角色保存，可在「剧情」里置顶或忘掉）'),
                 h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: configValue.growth !== false,
+                    onChange: (event) => setConfigDraft({ ...configValue, growth: event.target.checked }),
+                  }),
+                  '人设随剧情成长：整理剧情时让模型提议持久变化，由你采纳或驳回（采纳前的版本留在时间线里）'),
+                h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
                   '出戏检测',
                   h('select', {
                     value: configValue.oocMode ?? 'mark',
@@ -2009,6 +2025,8 @@ window.__ModuleLoader__.load({
       ['boundaries', '禁忌与边界', 4, '不会做、不会说的事。'],
       ['opening', '开场白', 5, '新对话的第一句。多个开场白用单独一行「### 开场 2」分隔。'],
       ['reminder', '每轮提醒', 2, '可选：每轮都要遵守的一两条要点（放在人格段最后，防止出戏）。'],
+      ['situations', '情境', 5, '可选：同一角色的几套表现，每套一个「### 名字」，可加「- keys: 剑, 敌人」按关键词切换，或「- when: 好感 >= 85」按状态切换，下面写这一情境下的表现。一次只生效一套；也可在对话的「剧情」里手动指定。'],
+      ['conditions', '条件表现', 3, '可选：一行一条「- 条件：表现」，如「- 好感 >= 60：说话更坦率」「- 心情 = 生气 且 信任 < 40：回答很短」。可用 好感、信任、心情、地点、情境、轮数 和自定义状态；条件成立时才注入。'],
     ];
 
     /** Mirror of lib/cards.js splitGreetings for the editor. */
@@ -2080,6 +2098,95 @@ window.__ModuleLoader__.load({
       });
     }
 
+    const TIMELINE_KINDS = {
+      version: ['版本', null],
+      'growth-accepted': ['成长', 'success'],
+      'growth-rejected': ['驳回的建议', null],
+      'growth-pending': ['待确认', 'warn'],
+      memory: ['记忆', null],
+    };
+
+    /**
+     * A character's timeline: growth suggestions waiting for a decision, then
+     * versions (restorable), decided suggestions and memories, newest first.
+     */
+    function TimelinePanel(props) {
+      const { timeline, onClose, onRestore, onDecide } = props;
+      const pending = timeline?.pending ?? [];
+      const events = (timeline?.timeline ?? []).filter((event) => event.kind !== 'growth-pending');
+      const sectionNames = { identity: '身份与背景', personality: '性格与行为准则', style: '语言风格', scenario: '场景', boundaries: '禁忌与边界', reminder: '每轮提醒' };
+      return h('div', {
+        style: { border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: '10px 12px', background: COLORS.layer2, display: 'flex', flexDirection: 'column', gap: 6 },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        h('span', { style: { font, fontSize: 12, fontWeight: 600 } }, '时间线'),
+        h('span', { style: { font, fontSize: 11, color: COLORS.faint } }, timeline === null ? '读取中…' : '人设如何随剧情变化；任何一个版本都能恢复'),
+        h('div', { style: { flex: '1 1 auto' } }),
+        h('button', { type: 'button', style: buttonStyle('ghost'), onClick: onClose }, '关闭')),
+      ...pending.map((proposal) => h('div', {
+        key: proposal.id,
+        style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 8px', borderRadius: 6, border: `1px solid ${COLORS.border}`, background: COLORS.layer, font, fontSize: 12 },
+      },
+      h('span', null, h('b', null, `成长建议 · ${sectionNames[proposal.section] ?? proposal.section}：`), proposal.text),
+      proposal.reason ? h('span', { style: { color: COLORS.muted } }, `依据：${proposal.reason}`) : null,
+      h('div', { style: { display: 'flex', gap: 6 } },
+        h('button', { type: 'button', style: buttonStyle('primary'), onClick: () => onDecide(proposal, true) }, '采纳'),
+        h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => onDecide(proposal, false) }, '驳回')))),
+      timeline !== null && events.length === 0
+        ? h('div', { style: { font, fontSize: 12, color: COLORS.faint } }, '还没有记录（每次保存前会留一版；聊天中角色的成长与记忆也会出现在这里）')
+        : null,
+      ...events.slice(0, 80).map((event, index) => {
+        const [kindLabel, tone] = TIMELINE_KINDS[event.kind] ?? [event.kind, null];
+        return h('div', { key: `${event.kind}-${event.version ?? event.id ?? index}`, style: { display: 'flex', alignItems: 'flex-start', gap: 8, font, fontSize: 12 } },
+          h('span', { style: { color: COLORS.faint, whiteSpace: 'nowrap', minWidth: 120 } }, event.at ? new Date(event.at).toLocaleString() : ''),
+          smallLabel(kindLabel, tone === 'success' ? COLORS.success : tone === 'warn' ? COLORS.warn : undefined),
+          h('span', { style: { flex: '1 1 auto', color: event.kind === 'growth-rejected' ? COLORS.faint : COLORS.text } },
+            `${event.pinned ? '📌 ' : ''}${event.label}${event.reason ? `（${event.reason}）` : ''}`),
+          event.kind === 'version'
+            ? h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => onRestore(event.version) }, '恢复')
+            : null);
+      }));
+    }
+
+    /**
+     * Who the user is to this character: overrides the global persona while
+     * this card is mounted (a conversation's own identity still wins).
+     */
+    function CardUserFields(props) {
+      const { cardId } = props;
+      const [value, setValue] = React.useState(null);
+      const [saved, setSaved] = React.useState(null);
+      React.useEffect(() => {
+        let alive = true;
+        void fetch(`${API}/timeline?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
+          .then((response) => response.json())
+          .then((data) => {
+            if (!alive || data?.ok !== true) return;
+            const next = { name: data.cardUser?.name ?? '', persona: data.cardUser?.persona ?? '' };
+            setValue(next);
+            setSaved(next);
+          })
+          .catch(() => { /* optional */ });
+        return () => { alive = false; };
+      }, [cardId]);
+      if (value === null) return null;
+      const dirty = saved === null || value.name !== saved.name || value.persona !== saved.persona;
+      return field('对这个角色而言，你是…', h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+        h('input', { value: value.name, maxLength: 40, placeholder: '你的名字（留空用设置里的「你的人设」）', 'aria-label': '对这个角色而言你的名字', onChange: (event) => setValue({ ...value, name: event.target.value }), style: inputStyle() }),
+        h('textarea', { value: value.persona, rows: 2, maxLength: 2000, placeholder: '你和这个角色的关系、你的身份……只在挂载这个角色时生效', 'aria-label': '对这个角色而言你的身份', onChange: (event) => setValue({ ...value, persona: event.target.value }), style: { ...inputStyle(), resize: 'vertical' } }),
+        dirty
+          ? h('div', null, h('button', {
+            type: 'button', style: buttonStyle(),
+            onClick: () => void act('setCardUser', { cardId, ...value }).then((result) => {
+              if (result !== null) {
+                setSaved(value);
+                toast('已保存你在这个角色面前的身份');
+              }
+            }),
+          }, '保存身份'))
+          : null));
+    }
+
     function CardEditor(props) {
       const { cardId, onClose } = props;
       const isNew = cardId === null;
@@ -2094,7 +2201,7 @@ window.__ModuleLoader__.load({
       const [workAsk, setWorkAsk] = React.useState(false);
       const [workInput, setWorkInput] = React.useState('');
       const [historyOpen, setHistoryOpen] = React.useState(false);
-      const [versions, setVersions] = React.useState([]);
+      const [timeline, setTimeline] = React.useState(null);
       const enrichAbort = React.useRef(null);
 
       const dirty = draft !== null && baseline !== null && draftSignature(draft) !== baseline;
@@ -2131,15 +2238,27 @@ window.__ModuleLoader__.load({
         });
       };
 
+      const loadTimeline = () => fetch(`${API}/timeline?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
+        .then(async (response) => {
+          const data = await response.json();
+          if (data?.ok === true) setTimeline(data);
+        })
+        .catch(() => { /* the timeline is optional */ });
       const openHistory = () => {
         setHistoryOpen(true);
-        setVersions([]);
-        void fetch(`${API}/history?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
-          .then(async (response) => {
-            const data = await response.json();
-            if (data?.ok === true) setVersions(Array.isArray(data.versions) ? data.versions : []);
-          })
-          .catch(() => { /* history is optional */ });
+        setTimeline(null);
+        void loadTimeline();
+      };
+      const decideGrowth = (proposal, accept) => {
+        void act('resolveGrowth', { cardId, proposalId: proposal.id, accept }).then((result) => {
+          if (result === null) {
+            setError(getSnapshot().error ?? '操作失败');
+            return;
+          }
+          toast(accept ? '已采纳，人设更新了（旧版本留在时间线里）' : '已驳回');
+          if (accept) onClose(true);
+          else void loadTimeline();
+        });
       };
 
       const restoreVersion = (at) => {
@@ -2283,7 +2402,7 @@ window.__ModuleLoader__.load({
               disabled: saving,
               style: buttonStyle('ghost'),
               onClick: openHistory,
-            }, '历史')
+            }, '时间线')
             : null,
           !isNew && !isDraftCard
             ? h('button', {
@@ -2304,36 +2423,10 @@ window.__ModuleLoader__.load({
             savingKind === 'save' ? '保存中…' : isNew ? '创建' : isDraftCard ? '保存草稿' : '保存')),
 
         historyOpen && !isDraftCard
-          ? h('div', {
-            style: {
-              border: `1px solid ${COLORS.border}`,
-              borderRadius: 8,
-              padding: '10px 12px',
-              background: COLORS.layer2,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-            },
-          },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-            h('span', { style: { font, fontSize: 12, fontWeight: 600 } }, '历史版本'),
-            h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
-              versions.length === 0 ? '还没有历史（每次保存前会留一版）' : `最近 ${versions.length} 版`),
-            h('div', { style: { flex: '1 1 auto' } }),
-            h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => setHistoryOpen(false) }, '关闭')),
-          versions.map((version) => h('div', {
-            key: version.at,
-            style: { display: 'flex', alignItems: 'center', gap: 8, font, fontSize: 12 },
-          },
-          h('span', { style: { color: COLORS.muted } },
-            `${new Date(Number(String(version.at).split('-')[0])).toLocaleString()} · ${Math.round(version.size / 100) / 10} KB`),
-          h('div', { style: { flex: '1 1 auto' } }),
-          h('button', {
-            type: 'button',
-            style: buttonStyle('ghost'),
-            onClick: () => restoreVersion(version.at),
-          }, '恢复'))))
+          ? h(TimelinePanel, { timeline, onClose: () => setHistoryOpen(false), onRestore: restoreVersion, onDecide: decideGrowth })
           : null,
+
+        !isNew && !isDraftCard ? h(CardUserFields, { cardId }) : null,
 
         workAsk
           ? h('div', {
