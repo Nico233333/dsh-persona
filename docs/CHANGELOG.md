@@ -4,7 +4,7 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.2.1] — 2026-12-05
 
 ### Fixed
 - **Web enrichment failed with `ai-invalid` on long cards**: the prompt sent

@@ -1,6 +1,6 @@
 {
   "name": "dsh-persona",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Global persona and roleplay plugin for DeepSeek Harness: mount one character across every session, with SillyTavern-compatible cards (greetings, example dialogue, lorebook), a user persona, live prompt preview and any-format import.",
   "keywords": [
     "dsh",
