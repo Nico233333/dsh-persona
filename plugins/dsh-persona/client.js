@@ -33,6 +33,7 @@ window.__ModuleLoader__.load({
       error: null,
       busy: null,
       toast: null,
+      scanned: null,
       tab: 'cards',
       quickOpen: false,
     };
@@ -153,14 +154,32 @@ window.__ModuleLoader__.load({
         const file = files[index];
         options?.onProgress?.(index, files.length, file.name);
         const query = `filename=${encodeURIComponent(file.name)}${options?.login === true ? '&login=1' : ''}`;
-        const response = await fetch(`${API}/import-file?${query}`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { [ACTION_HEADER]: '1', 'content-type': 'application/octet-stream' },
-          signal: options?.signal,
-          body: file,
-        });
-        const data = await response.json();
+        let password = null;
+        let data = null;
+        let response = null;
+        // A password-protected archive asks for its password (up to three tries).
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          response = await fetch(`${API}/import-file?${query}`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              [ACTION_HEADER]: '1',
+              'content-type': 'application/octet-stream',
+              ...(password === null ? {} : { 'x-dsh-persona-password': encodeURIComponent(password) }),
+            },
+            signal: options?.signal,
+            body: file,
+          });
+          data = await response.json();
+          const locked = data?.error === 'zip-password-required' || data?.error === 'zip-password-wrong';
+          if (!locked || attempt === 3) break;
+          const answer = window.prompt(`${data.error === 'zip-password-wrong' ? '密码不对，请重新输入' : '这个压缩包有密码'}：${file.name}`, '');
+          if (answer === null || answer.length === 0) throw new Error('没有输入压缩包密码，已跳过');
+          password = answer;
+        }
+        if (data?.error === 'pdf-scanned') {
+          patch({ scanned: { filename: file.name, message: data.message, pages: Array.isArray(data.pages) ? data.pages : [] } });
+        }
         if (!response.ok || data?.ok !== true) {
           throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
         }
@@ -1042,7 +1061,7 @@ window.__ModuleLoader__.load({
       };
       const promoteAllDrafts = async () => {
         const result = await act('promoteDrafts', {});
-        if (result !== null) toast(`已保存 ${result.promoted ?? 0} 张草稿为卡`);
+        if (result !== null) toast(`已保存 ${result.promoted ?? 0} 张草稿为卡${result.enriching > 0 ? `，正在后台逐张联网补全 ${result.enriching} 张` : ''}`);
       };
 
       const pageStyle = {
@@ -1261,9 +1280,40 @@ window.__ModuleLoader__.load({
             h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
               h('div', { style: { font, fontSize: 21, fontWeight: 650, letterSpacing: 0.2 } }, '人格'),
               h('div', { style: { font, fontSize: 12, color: COLORS.muted, marginTop: 4 } },
-                '登录、卡片、预览、草稿都在这里；其它地方不再提供人格入口。')),
+                '登录、卡片、预览、草稿都在这里；对话输入框左边的小标签可以给单个对话换人或开群聊。')),
             state.loading && data === null ? h('span', { style: { font, fontSize: 12, color: COLORS.muted } }, '读取中…') : null,
             toastLine(state)),
+
+          state.scanned !== null && state.scanned !== undefined
+            ? h('div', {
+              style: {
+                border: `1px solid ${COLORS.borderStrong}`,
+                borderRadius: 8,
+                padding: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                font,
+                fontSize: 12,
+                background: COLORS.layer,
+              },
+            },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+              h('span', { style: { flex: '1 1 auto', fontWeight: 600 } }, `扫描版 PDF：${state.scanned.filename}`),
+              h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => patch({ scanned: null }) }, '关闭')),
+            h('div', { style: { color: COLORS.muted } }, state.scanned.message),
+            state.scanned.pages.length > 0
+              ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                ...state.scanned.pages.map((id, index) => h('a', {
+                  key: id,
+                  href: `${API}/image?id=${encodeURIComponent(id)}`,
+                  target: '_blank',
+                  rel: 'noreferrer',
+                  download: `${state.scanned.filename}-第${index + 1}页.jpg`,
+                  style: { color: COLORS.text },
+                }, `第 ${index + 1} 页`)))
+              : null)
+            : null,
 
           h('div', {
             style: { display: 'flex', alignItems: 'baseline', borderBottom: `1px solid ${COLORS.border}` },

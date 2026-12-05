@@ -21,6 +21,8 @@ import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
+/** Archive password for one import request (URI-encoded), kept out of the URL and logs. */
+const PASSWORD_HEADER = 'x-dsh-persona-password';
 const MAX_BODY_BYTES = 1024 * 1024;
 /** Character-card uploads (PNG covers can be a few MB); the JSON routes stay small. */
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -907,6 +909,32 @@ export async function combineCards(ctx, store, cardIds) {
  * @param {string} draftId
  * @param {{ login?: boolean }} options
  */
+/**
+ * Web-enrich several promoted cards one after another (best-effort).
+ * @param {{ ctx: any, store: PersonaStore }} deps
+ * @param {string[]} cardIds
+ */
+export async function enrichSequentially(deps, cardIds) {
+  let enriched = 0;
+  for (const id of cardIds) {
+    const card = deps.store.getCard(id);
+    if (card === null) continue;
+    try {
+      const result = await aiEnrichCard(deps.ctx, deps.store, card, {
+        subject: card.name,
+        work: card.source?.work ?? '',
+        needsSupplement: true,
+        searchQueries: [],
+      });
+      if (result?.ok === true) enriched += 1;
+    } catch {
+      /* one failed lookup must not stop the rest */
+    }
+  }
+  deps.store.appendAudit({ type: 'batch-enrich', total: cardIds.length, enriched });
+  return enriched;
+}
+
 async function promoteWithEnrichment(deps, store, draftId, options = {}) {
   const promoted = store.promoteDraft(draftId);
   let enrichment = null;
@@ -1144,16 +1172,22 @@ async function applyAction(deps, body) {
       const requested = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
       const ids = requested.length > 0 ? requested : store.listDrafts().map((draft) => draft.id);
       let promoted = 0;
+      const toEnrich = [];
       for (const id of ids.slice(0, 50)) {
         if (!store.hasDraft(id)) continue;
         try {
-          store.promoteDraft(id);
+          const card = store.promoteDraft(id);
           promoted += 1;
+          if (typeof card.source?.work === 'string' && card.source.work.length > 0) toEnrich.push(card.id);
         } catch {
           /* one bad draft must not stop the batch */
         }
       }
-      resultExtra = { promoted };
+      // Group drafts know their work: enrich them one by one in the background,
+      // so saving stays instant; the page picks the results up on its next poll.
+      const enriching = store.config().enrichFromWeb !== false ? toEnrich.length : 0;
+      if (enriching > 0) void enrichSequentially(deps, toEnrich);
+      resultExtra = { promoted, enriching };
       break;
     }
     case 'combineCards': {
@@ -1654,9 +1688,16 @@ async function handleRequest(deps, req, res) {
       }
       const aiEnabled = url.searchParams.get('ai') !== '0';
       const login = url.searchParams.get('login') === '1';
+      let password;
+      try {
+        const header = req.headers[PASSWORD_HEADER];
+        password = typeof header === 'string' && header.length > 0 ? decodeURIComponent(header) : undefined;
+      } catch {
+        password = undefined;
+      }
       let extraction;
       try {
-        extraction = extractDocument(bytes);
+        extraction = extractDocument(bytes, { password });
       } catch (error) {
         sendJson(res, 400, { ok: false, error: 'parse-failed', message: String(error?.message ?? error) });
         return;
@@ -1665,17 +1706,34 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 400, { ok: false, error: 'unsupported-format', message: extraction.reason });
         return;
       }
+      if (extraction.kind === 'locked') {
+        sendJson(res, 400, { ok: false, error: extraction.code, message: extraction.reason });
+        return;
+      }
+      if (extraction.kind === 'scanned') {
+        // Keep the page images so the user can hand them to a vision model in chat.
+        const pages = [];
+        for (const [index, image] of extraction.images.slice(0, 20).entries()) {
+          try {
+            pages.push(deps.store.saveImage({ data: image, filename: `${filename}-p${index + 1}.jpg` }).id);
+          } catch {
+            /* a page we cannot keep is skipped */
+          }
+        }
+        sendJson(res, 400, { ok: false, error: 'pdf-scanned', message: extraction.reason, pages });
+        return;
+      }
       if (extraction.kind === 'bundle') {
         const importedMany = [];
         const files = extraction.files.slice(0, 12);
         for (const [index, file] of files.entries()) {
           let nested;
           try {
-            nested = extractDocument(file.data);
+            nested = extractDocument(file.data, { password });
           } catch {
             continue;
           }
-          if (nested.kind === 'bundle' || nested.kind === 'unsupported') continue;
+          if (!['text', 'png'].includes(nested.kind)) continue;
           const outcome = await importOne(deps, nested, file.name, { aiEnabled, login: login && index === 0 });
           if (outcome.imported !== undefined) importedMany.push(outcome.imported);
           else if (outcome.aiSplit !== undefined) {

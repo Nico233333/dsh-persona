@@ -4,6 +4,33 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] — unreleased
+
+### Added
+- **Per-conversation mounts**: the composer chip's quick panel mounts a card
+  for 「仅此对话」 or globally; a conversation can also use no persona, or go
+  back to following the global mount. Stored in `sessions.json`.
+- **Group chat**: mount up to 6 cards in one conversation (or globally). The
+  model plays every member, each line starting with the speaker's name.
+  Speaking order: by situation (a member named in your message answers first)
+  or round-robin. The first member delivers the opening greeting.
+- **Avatar crop after an illustration split**: each split character gets a
+  head-and-shoulders avatar cut from its bounding box (the Host plans the
+  square from the image header, the page crops it with a canvas).
+- **Import coverage**: Word 97–2003 `.doc`; ZIP64; password-protected ZIP
+  (ZipCrypto and WinZip AES) with a password prompt; PDF and PNG files inside
+  ZIP bundles; scanned PDFs now return their page images to download and hand
+  to a vision model in chat (the plugin itself has no OCR).
+- **「全部保存为卡」 enriches group drafts one by one** in the background when
+  web enrichment is on.
+
+### Fixed
+- **PDF import returned garbage for most real PDFs**: FlateDecode streams were
+  inflated as raw deflate (they are zlib-wrapped), embedded font programs were
+  read as text, and one global glyph map mixed up fonts. Streams are now
+  inflated properly, only content streams are read, and each font uses its own
+  `/ToUnicode` map (object streams included).
+
 ## [2.0.0] — 2026-12-05
 
 Roleplay release: SillyTavern cards now come across intact, the user has a

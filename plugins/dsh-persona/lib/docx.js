@@ -16,8 +16,8 @@ export function isDocx(buffer) {
  * @param {Buffer|Uint8Array} buffer
  * @returns {string}
  */
-export function extractDocxText(buffer) {
-  const xml = readZipEntry(buffer, 'word/document.xml');
+export function extractDocxText(buffer, password) {
+  const xml = readZipEntry(buffer, 'word/document.xml', password);
   if (xml === null) throw new Error('.docx 里没有 word/document.xml');
   return wordXmlToText(xml.toString('utf8'));
 }

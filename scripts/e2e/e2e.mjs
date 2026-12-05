@@ -230,6 +230,7 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   check('avatar upload needs the action header', rejected.status === 403);
 }
 
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -329,6 +330,47 @@ await settle();
 check('group formed from the panel', sections.get('sess-other').text().includes('同时扮演以下 2 个角色'));
 check('chip shows group', window.document.querySelector('button[aria-label]')?.textContent.includes('群聊'), window.document.querySelector('button[aria-label]')?.textContent);
 await act(async () => { root.unmount(); });
+
+// Import coverage: ZIP64, encrypted ZIP (ZipCrypto + AES), Word 97 .doc, PDF text, scanned PDF.
+{
+  const fixture = (name) => readFileSync(join(here, 'fixtures', name));
+  const upload = async (name, password) => {
+    const response = await fetch(`${base}/api/dsh/persona/import-file?filename=${encodeURIComponent(name)}&ai=0`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-dsh-persona-action': '1',
+        ...(password === undefined ? {} : { 'x-dsh-persona-password': encodeURIComponent(password) }),
+      },
+      body: fixture(name),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  const cardText = async (id) => (await fetch(`${base}/api/dsh/persona/card?id=${id}`).then((response) => response.json())).card;
+  const zip64 = await upload('zip64.zip');
+  check('zip64 bundle imports', zip64.status === 200 && zip64.data.importedMany?.length === 1, JSON.stringify(zip64.data).slice(0, 200));
+  const lockedZip = await upload('zipcrypto-secret.zip');
+  check('encrypted zip asks for password', lockedZip.data.error === 'zip-password-required', JSON.stringify(lockedZip.data));
+  const wrongZip = await upload('zipcrypto-secret.zip', 'nope');
+  check('wrong zip password reported', wrongZip.data.error === 'zip-password-wrong', JSON.stringify(wrongZip.data));
+  const openZip = await upload('zipcrypto-secret.zip', 'secret');
+  check('zipcrypto zip imports with password', openZip.status === 200 && openZip.data.importedMany?.length === 1, JSON.stringify(openZip.data).slice(0, 200));
+  const aesZip = await upload('aes-secret.zip', 'secret');
+  check('aes zip imports with password', aesZip.status === 200 && aesZip.data.importedMany?.length === 1, JSON.stringify(aesZip.data).slice(0, 200));
+  const doc = await upload('word97.doc');
+  const docCard = doc.data.imported ? await cardText(doc.data.imported.id) : null;
+  check('word 97 .doc imports its text', docCard !== null && JSON.stringify(docCard.sections).includes('灯塔看守'), JSON.stringify(doc.data).slice(0, 300));
+  const pdf = await upload('libreoffice.pdf');
+  const pdfCard = pdf.data.imported ? await cardText(pdf.data.imported.id) : null;
+  const pdfBody = JSON.stringify(pdfCard?.sections ?? {});
+  check('pdf text is readable (per-font ToUnicode)', pdfBody.includes('灯塔看守') && pdfBody.includes('Plain ASCII line'), pdfBody.slice(0, 300));
+  const scanned = await upload('scanned.pdf');
+  check('scanned pdf returns its page images', scanned.data.error === 'pdf-scanned' && scanned.data.pages?.length === 1, JSON.stringify(scanned.data));
+  const page = await fetch(`${base}/api/dsh/persona/image?id=${scanned.data.pages?.[0]}`);
+  check('scanned page image downloadable', page.status === 200 && page.headers.get('content-type') === 'image/jpeg');
+}
+
+
 server.close();
 rmSync(dataDir, { recursive: true, force: true });
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
