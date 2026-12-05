@@ -40,8 +40,8 @@
         "zh": "全局人格系统"
       },
       "description": {
-        "en": "Mount one persona for the whole Harness: a dedicated persona page, an editable card library with live prompt preview, version history, any-format import and optional web enrichment.",
-        "zh": "为整个 Harness 挂载同一个人格：专门的「人格」页、可编辑卡片库与实时提示词预览、版本历史、任意格式导入与可选联网补全。"
+        "en": "Roleplay persona plugin for DeepSeek Harness: mount characters globally or per conversation, group chats, SillyTavern card import/export, one-sentence character creation, character memory, relationship state, plot summaries, branches and a persona that grows with the story.",
+        "zh": "DeepSeek Harness 的角色扮演人格插件：全局或按对话挂载角色、群聊、酒馆卡导入导出、一句话捏人、角色记忆、关系状态、前情提要、剧情分支，以及随剧情成长的人设。"
       },
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0icGVyc29uYS1iZyIgeDE9IjAiIHkxPSIwIiB4Mj0iMSIgeTI9IjEiPgogICAgICA8c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiM2ZDhjZmYiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMzU1MmQ2Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iNTYiIGhlaWdodD0iNTYiIHJ4PSIxNiIgZmlsbD0idXJsKCNwZXJzb25hLWJnKSIvPgogIDxwYXRoIGQ9Ik0xOCAyNmMwLTYgNi0xMCAxNC0xMHMxNCA0IDE0IDEwdjljMCA4LTYgMTQtMTQgMTRzLTE0LTYtMTQtMTR6IiBmaWxsPSIjZmZmZmZmIiBmaWxsLW9wYWNpdHk9IjAuMTYiLz4KICA8Y2lyY2xlIGN4PSIyNSIgY3k9IjMwIiByPSIzLjIiIGZpbGw9IiNmZmZmZmYiLz4KICA8Y2lyY2xlIGN4PSIzOSIgY3k9IjMwIiByPSIzLjIiIGZpbGw9IiNmZmZmZmYiLz4KICA8cGF0aCBkPSJNMjYgMzljMi4yIDIuNiA0LjYgMy45IDYgMy45czMuOC0xLjMgNi0zLjkiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZmZmZiIgc3Ryb2tlLXdpZHRoPSIyLjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K",
       "author": "Nico",
@@ -58,6 +58,19 @@
         ]
       },
       "versions": [
+        {
+          "version": "2.2.0",
+          "publishTimestamp": 1796496705,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Nico233333/dsh-persona",
+            "commit": "7a334a14d58f170e26fdc1dc5870bced16892f99",
+            "path": "plugins/dsh-persona"
+          },
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
+        },
         {
           "version": "1.7.0",
           "publishTimestamp": 1793983661,
