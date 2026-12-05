@@ -91,7 +91,7 @@ DeepSeek Harness 默认在每个会话里只有一个“助手”。这个插件
 
 ```text
 plugin_manager install_bundle
-  target: git+https://github.com/Nico233333/dsh-persona.git#7a334a14d58f170e26fdc1dc5870bced16892f99&path:/plugins/dsh-persona
+  target: git+https://github.com/Nico233333/dsh-persona.git#3d594ae7fabb8a17fa5ca1670a99435f39a7766c&path:/plugins/dsh-persona
 ```
 
 `#` 后面是 40 位提交 SHA（固定版本，避免拉到未发布的改动）；`path:` 指向仓库里的插件目录。
@@ -105,7 +105,7 @@ DSH 不内置任何索引源；先启用「实验性插件」里的 **自定义�
 https://raw.githubusercontent.com/Nico233333/dsh-persona/main/market/index.json
 ```
 
-索引只做展示与固定版本安装：条目指向本仓库 `7a334a1`（v2.2.0） 的 `plugins/dsh-persona`，
+索引只做展示与固定版本安装：条目指向本仓库 `3d594ae`（v2.2.1） 的 `plugins/dsh-persona`，
 不含任何构建脚本；安装前的确认框会显示 Git 仓库、提交与目录。
 
 ## 快速开始

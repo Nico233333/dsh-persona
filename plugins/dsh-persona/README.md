@@ -19,7 +19,7 @@ plugin_manager install_bundle
 
 ```text
 plugin_manager install_bundle
-  target: git+https://github.com/Nico233333/dsh-persona.git#7a334a14d58f170e26fdc1dc5870bced16892f99&path:/plugins/dsh-persona
+  target: git+https://github.com/Nico233333/dsh-persona.git#3d594ae7fabb8a17fa5ca1670a99435f39a7766c&path:/plugins/dsh-persona
 ```
 
 需要 DeepSeek Harness 0.2.x（Web / Desktop）。
