@@ -4,8 +4,9 @@
  * Layout (defaults to `~/.dsh-persona`, overridable through `DSH_PERSONA_DIR`):
  *
  *   config.json      reserved preferences
- *   state.json       { activePersonaId, updatedAt }
- *   overrides.json   legacy per-session overrides; cleared on load (global login only)
+ *   state.json       { activePersonaId, members, groupMode, updatedAt } — the global mount
+ *   sessions.json    { [sessionId]: { members, groupMode, updatedAt } } — per-conversation mounts
+ *   overrides.json   legacy (pre-1.0) per-session overrides; cleared on load
  *   stats.json       { [cardId]: { activations, lastActivatedAt } }
  *   personas/        one `<id>.md` per card
  *   drafts/          one `<id>.md` per draft (`draft: true`)
@@ -22,6 +23,27 @@ import { CARD_FORMAT_VERSION, joinGreetings, normalizeOptions, parseCard, serial
 import { embedPngText, extractPngCardText, isPng, placeholderPng } from './png.js';
 
 const MAX_RAW_BYTES = 200 * 1024;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_SESSION_MOUNTS = 500;
+const MAX_GROUP_MEMBERS = 6;
+/** How a group chat picks who speaks: the model decides, or members take turns. */
+export const GROUP_MODES = ['natural', 'round'];
+
+/** @param {unknown} value @returns {string[]} unique, safe card ids, capped. */
+function normalizeMembers(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item ?? '');
+    if (/^[A-Za-z0-9_-]{1,80}$/.test(id) && !out.includes(id)) out.push(id);
+  }
+  return out.slice(0, MAX_GROUP_MEMBERS);
+}
+
+/** @param {unknown} value @returns {'natural'|'round'} */
+function normalizeGroupMode(value) {
+  return GROUP_MODES.includes(value) ? value : 'natural';
+}
 const LORE_MODES = ['keyword', 'always', 'off'];
 
 /** @param {unknown} value @param {number} fallback */
@@ -248,6 +270,7 @@ export class PersonaStore {
     this.splitsDir = join(dir, 'splits');
     this.historyDir = join(dir, 'history');
     this.statePath = join(dir, 'state.json');
+    this.sessionsPath = join(dir, 'sessions.json');
     this.overridesPath = join(dir, 'overrides.json');
     this.statsPath = join(dir, 'stats.json');
     this.ensureDirs();
@@ -429,10 +452,28 @@ export class PersonaStore {
   /** @returns {{ activePersonaId: string|null, updatedAt: string|null }} */
   state() {
     const raw = this.readJson(this.statePath, {});
+    const members = normalizeMembers(raw.members ?? (typeof raw.activePersonaId === 'string' ? [raw.activePersonaId] : []));
     return {
-      activePersonaId: typeof raw.activePersonaId === 'string' && raw.activePersonaId.length > 0 ? raw.activePersonaId : null,
+      activePersonaId: members[0] ?? null,
+      members,
+      groupMode: normalizeGroupMode(raw.groupMode),
       updatedAt: clampString(raw.updatedAt) || null,
     };
+  }
+
+  /** @returns {Record<string, { members: string[], groupMode: string, updatedAt: string|null }>} per-conversation mounts. */
+  sessionMounts() {
+    const raw = this.readJson(this.sessionsPath, {});
+    const out = {};
+    for (const [sessionId, value] of Object.entries(raw ?? {})) {
+      if (!SESSION_ID_PATTERN.test(sessionId) || value === null || typeof value !== 'object') continue;
+      out[sessionId] = {
+        members: normalizeMembers(value.members),
+        groupMode: normalizeGroupMode(value.groupMode),
+        updatedAt: clampString(value.updatedAt) || null,
+      };
+    }
+    return out;
   }
 
   /** @returns {Record<string, { activations: number, lastActivatedAt: string|null }>} */
@@ -563,23 +604,103 @@ export class PersonaStore {
    * @param {string|undefined} [_sessionId]
    * @returns {{ personaId: string, scope: 'global' }|null}
    */
-  effective(_sessionId) {
-    const state = this.state();
-    if (state.activePersonaId !== null && this.hasPersona(state.activePersonaId)) {
-      return { personaId: state.activePersonaId, scope: 'global' };
+  effective(sessionId) {
+    const usable = (ids) => ids.filter((id) => this.hasPersona(id));
+    if (typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId)) {
+      const mount = this.sessionMounts()[sessionId];
+      if (mount !== undefined) {
+        const members = usable(mount.members);
+        // An explicit empty mount means "no persona in this conversation".
+        if (members.length === 0) return null;
+        return { personaId: members[0], personaIds: members, groupMode: mount.groupMode, scope: 'session' };
+      }
     }
-    return null;
+    const state = this.state();
+    const members = usable(state.members);
+    if (members.length === 0) return null;
+    return { personaId: members[0], personaIds: members, groupMode: state.groupMode, scope: 'global' };
   }
 
-  /** @param {string|null} cardId */
+  /**
+   * Mount one card globally (replacing any group), or clear the global mount.
+   * @param {string|null} cardId
+   */
   setGlobal(cardId) {
-    this.writeJson(this.statePath, { activePersonaId: cardId, updatedAt: new Date().toISOString() });
-    if (typeof cardId === 'string' && cardId.length > 0) {
-      this.bumpStat(cardId);
-      this.appendAudit({ type: 'login', cardId });
-    } else {
-      this.appendAudit({ type: 'logout' });
+    this.setGlobalMembers(typeof cardId === 'string' && cardId.length > 0 ? [cardId] : []);
+  }
+
+  /**
+   * Mount one or more cards globally. Two or more members make a group chat.
+   * @param {string[]} cardIds
+   * @param {string} [groupMode]
+   */
+  setGlobalMembers(cardIds, groupMode) {
+    const members = normalizeMembers(cardIds).filter((id) => this.hasPersona(id));
+    const current = this.state();
+    this.writeJson(this.statePath, {
+      activePersonaId: members[0] ?? null,
+      members,
+      groupMode: normalizeGroupMode(groupMode ?? current.groupMode),
+      updatedAt: new Date().toISOString(),
+    });
+    for (const id of members) if (!current.members.includes(id)) this.bumpStat(id);
+    if (members.length > 0) this.appendAudit({ type: 'login', cardId: members[0], members });
+    else this.appendAudit({ type: 'logout' });
+  }
+
+  /**
+   * Mount cards for one conversation only. An empty list means this
+   * conversation uses no persona even when a global one is mounted.
+   * @param {string} sessionId
+   * @param {string[]} cardIds
+   * @param {string} [groupMode]
+   */
+  setSessionMembers(sessionId, cardIds, groupMode) {
+    if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) throw new Error('会话 id 无效');
+    const mounts = this.sessionMounts();
+    const previous = mounts[sessionId];
+    const members = normalizeMembers(cardIds).filter((id) => this.hasPersona(id));
+    mounts[sessionId] = {
+      members,
+      groupMode: normalizeGroupMode(groupMode ?? previous?.groupMode),
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeSessionMounts(mounts);
+    for (const id of members) if (!(previous?.members ?? []).includes(id)) this.bumpStat(id);
+    this.appendAudit({ type: 'session-mount', sessionId, members });
+  }
+
+  /** Let one conversation follow the global mount again. @param {string} sessionId */
+  clearSession(sessionId) {
+    const mounts = this.sessionMounts();
+    if (mounts[sessionId] === undefined) return;
+    delete mounts[sessionId];
+    this.writeSessionMounts(mounts);
+    this.appendAudit({ type: 'session-follow-global', sessionId });
+  }
+
+  /** @param {Record<string, any>} mounts */
+  writeSessionMounts(mounts) {
+    // Keep the file bounded: the oldest conversations fall off first.
+    const entries = Object.entries(mounts)
+      .sort((a, b) => String(b[1].updatedAt ?? '').localeCompare(String(a[1].updatedAt ?? '')))
+      .slice(0, MAX_SESSION_MOUNTS);
+    this.writeJson(this.sessionsPath, Object.fromEntries(entries));
+  }
+
+  /** Remove a deleted card from every mount. @param {string} id */
+  forgetMember(id) {
+    const state = this.state();
+    if (state.members.includes(id)) this.setGlobalMembers(state.members.filter((member) => member !== id));
+    const mounts = this.sessionMounts();
+    let changed = false;
+    for (const mount of Object.values(mounts)) {
+      if (mount.members.includes(id)) {
+        mount.members = mount.members.filter((member) => member !== id);
+        changed = true;
+      }
     }
+    if (changed) this.writeSessionMounts(mounts);
   }
 
   /** @param {string} base @returns {string} an id unused by both personas and drafts. */
@@ -770,7 +891,7 @@ export class PersonaStore {
   deleteCard(id) {
     if (!this.hasPersona(id)) throw new Error(`卡片不存在: ${id}`);
     const removed = this.getCard(id);
-    if (this.state().activePersonaId === id) this.setGlobal(null);
+    this.forgetMember(id);
     try { unlinkSync(join(this.personasDir, `${id}.md`)); } catch { /* already gone */ }
     const stats = this.stats();
     if (Object.prototype.hasOwnProperty.call(stats, id)) {

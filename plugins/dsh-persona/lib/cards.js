@@ -415,66 +415,158 @@ export function pickGreeting(greetings, choice, seed) {
  * @returns {string}
  */
 export function renderPersona(card, options = {}) {
-  const maxChars = Number.isFinite(options.maxChars)
-    ? Math.min(60000, Math.max(2000, Math.round(options.maxChars)))
-    : MAX_RENDERED_CHARS;
-  const cleanName = (value) => String(value ?? '').replace(/[<>{}]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
-  const macros = {
-    user: cleanName(options.userName) || '用户',
-    char: cleanName(card.name) || '角色',
-  };
+  const macros = { user: cleanName(options.userName) || '用户', char: cleanName(card.name) || '角色' };
+  const parts = cardParts(card, options, macros, { level: 2, firstTurnText: '这是本对话的第一轮。请以下面这段开场白作为你的第一条回复，保持原意与语气，可以自然衔接用户的第一句话：' });
+  const core = [...parts.core, ...userPart(options, macros, 2)];
+  const head = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
+  return fitToBudget(head, [
+    [core, parts.loreAlways, parts.loreKeyword, parts.examples, parts.opening, parts.reminder],
+    [core, parts.loreAlways, parts.loreKeyword, parts.opening, parts.reminder],
+    [core, parts.loreAlways, parts.opening, parts.reminder],
+    [core, parts.loreAlways, parts.reminder],
+  ], options.maxChars);
+}
+
+/**
+ * Render a group chat: several cards mounted in one conversation. The model
+ * plays every member; each reply names its speaker. In `round` mode members
+ * take turns (by the number of replies so far); a member named in the user's
+ * latest message is asked to answer first.
+ *
+ * @param {Array<Record<string, any>>} cards members, in mount order.
+ * @param {Parameters<typeof renderPersona>[1] & {
+ *   groupMode?: 'natural'|'round',
+ *   replies?: number,
+ *   latestUserText?: string,
+ * }} options
+ * @returns {string}
+ */
+export function renderGroup(cards, options = {}) {
+  const members = (Array.isArray(cards) ? cards : []).filter((card) => card !== null && typeof card === 'object');
+  if (members.length === 0) return '';
+  if (members.length === 1) return renderPersona(members[0], options);
+  const user = cleanName(options.userName) || '用户';
+  const names = members.map((card) => cleanName(card.name) || card.id);
+  const shortNames = names.map(shortName);
+  const latest = String(options.latestUserText ?? '');
+  const mentioned = names.filter((name, index) => latest.length > 0
+    && (latest.includes(name) || (shortNames[index].length > 0 && latest.includes(shortNames[index]))));
+  const rules = [
+    `你在同一个对话里同时扮演以下 ${names.length} 个角色：${names.join('、')}。`,
+    '- 每段发言单独起行，以「角色名：」开头；一条回复里可以有多位角色依次发言，也可以只有一位。',
+    '- 每个角色保持各自的性格、立场与说话方式，不要混淆，也不要让角色知道他不该知道的事。',
+    `- 不要替${user}说话、行动或做决定。`,
+  ];
+  if (options.groupMode === 'round') {
+    const replies = Number.isInteger(options.replies) && options.replies >= 0 ? options.replies : 0;
+    const speaker = names[replies % names.length];
+    rules.push(`- 发言顺序：轮流。本轮由「${speaker}」主要发言，其他角色只在必要时简短插话。`);
+  } else {
+    rules.push('- 发言顺序：按情境决定谁回应，最相关的角色先开口；不必每个角色每轮都说话。');
+  }
+  if (mentioned.length > 0) rules.push(`- ${user}这次点名了「${mentioned.join('、')}」：请让被点名的角色回应。`);
+  const head = [
+    `<persona id="group" name="${escapeAttribute(names.join('、'))}">`,
+    RENDER_HEADER,
+    '',
+    '## 群聊规则',
+    escapeText(rules.join('\n'), { user, char: names[0] }),
+    '',
+  ];
+  const per = members.map((card, index) => {
+    const macros = { user, char: names[index] };
+    const parts = cardParts(card, { ...options, openingMode: index === 0 ? options.openingMode : 'off' }, macros, {
+      level: 3,
+      firstTurnText: `这是本对话的第一轮。请由「${names[index]}」以下面这段开场白开场（以「${names[index]}：」开头），保持原意与语气：`,
+    });
+    return { title: [`## 角色：${escapeText(names[index], macros)}`, ''], ...parts };
+  });
+  const userBlock = userPart(options, { user, char: names[0] }, 2);
+  const pick = (keys) => [...userBlock, ...per.flatMap((member) => [
+    ...member.title,
+    ...keys.flatMap((key) => member[key]),
+  ])];
+  return fitToBudget(head, [
+    [pick(['core', 'loreAlways', 'loreKeyword', 'examples', 'opening', 'reminder'])],
+    [pick(['core', 'loreAlways', 'loreKeyword', 'opening', 'reminder'])],
+    [pick(['core', 'loreAlways', 'opening', 'reminder'])],
+    [pick(['core', 'loreAlways', 'reminder'])],
+  ], options.maxChars);
+}
+
+/** @param {unknown} value @returns {string} a display name safe to splice into prompt text. */
+function cleanName(value) {
+  return String(value ?? '').replace(/[<>{}]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
+/** "祀（岁之第十三代理人）" → "祀". @param {string} name */
+function shortName(name) {
+  return String(name ?? '').split(/[（(]/u)[0].trim();
+}
+
+/** The user's own persona block. */
+function userPart(options, macros, level) {
+  const userPersona = typeof options.userPersona === 'string' ? options.userPersona.trim() : '';
+  if (userPersona.length === 0 && macros.user === '用户') return [];
+  return [`${'#'.repeat(level)} 对话对象（用户扮演的角色）`, escapeText(`名字：${macros.user}${userPersona.length > 0 ? `\n${userPersona}` : ''}`, macros), ''];
+}
+
+/**
+ * Render one card's parts, each an array of lines, so single and group
+ * rendering share escaping, lore selection and greeting rules.
+ */
+function cardParts(card, options, macros, layout) {
+  const h2 = '#'.repeat(layout.level);
+  const h3 = '#'.repeat(layout.level + 1);
   const esc = (text) => escapeText(text, macros);
   const sections = card.sections ?? {};
-  const head = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
   const core = [];
   for (const key of ['identity', 'personality', 'style', 'scenario', 'boundaries']) {
     const content = sections[key];
     if (typeof content === 'string' && content.trim().length > 0) {
       const title = SECTION_TITLES.find(([candidate]) => candidate === key)[1];
-      core.push(`## ${title}`, esc(content.trim()), '');
+      core.push(`${h2} ${title}`, esc(content.trim()), '');
     }
-  }
-  const userPersona = typeof options.userPersona === 'string' ? options.userPersona.trim() : '';
-  if (userPersona.length > 0 || macros.user !== '用户') {
-    core.push('## 对话对象（用户扮演的角色）', esc(`名字：${macros.user}${userPersona.length > 0 ? `\n${userPersona}` : ''}`), '');
   }
   const loreAlways = [];
   const loreKeyword = [];
   for (const entry of selectLore(card.lore, options.userText)) {
     if (typeof entry.content !== 'string' || entry.content.trim().length === 0) continue;
-    const block = [`### ${esc(String(entry.title ?? '条目').trim())}`, esc(entry.content.trim()), ''];
+    const block = [`${h3} ${esc(String(entry.title ?? '条目').trim())}`, esc(entry.content.trim()), ''];
     (entry.mode === 'always' ? loreAlways : loreKeyword).push(...block);
   }
   const examples = [];
   if (options.includeExamples === true && typeof sections.examples === 'string' && sections.examples.trim().length > 0) {
-    examples.push('## 示例对话（仅作风格参考，不要当成已发生的对话）', esc(sections.examples.trim()), '');
+    examples.push(`${h2} 示例对话（仅作风格参考，不要当成已发生的对话）`, esc(sections.examples.trim()), '');
   }
   const opening = [];
   const openingMode = options.openingMode ?? (options.includeOpening === true ? 'context' : 'off');
   const greeting = pickGreeting(splitGreetings(sections.opening), card.options?.greeting ?? 0, options.greetingSeed);
   if (greeting.length > 0 && openingMode !== 'off') {
     if (openingMode === 'first' && options.firstTurn === true) {
-      opening.push('## 开场白', '这是本对话的第一轮。请以下面这段开场白作为你的第一条回复，保持原意与语气，可以自然衔接用户的第一句话：', esc(greeting), '');
+      opening.push(`${h2} 开场白`, layout.firstTurnText, esc(greeting), '');
     } else if (openingMode === 'context') {
-      opening.push('## 开场白（语气参考，不要逐字复述）', esc(greeting), '');
+      opening.push(`${h2} 开场白（语气参考，不要逐字复述）`, esc(greeting), '');
     }
   }
   const reminder = [];
   if (typeof sections.reminder === 'string' && sections.reminder.trim().length > 0) {
-    reminder.push('## 每轮提醒', esc(sections.reminder.trim()), '');
+    reminder.push(`${h2} 每轮提醒`, esc(sections.reminder.trim()), '');
   }
-  const assemble = (parts) => [...head, ...parts, '</persona>'].join('\n').replace(/\n{3,}/g, '\n\n');
-  // Drop optional parts, lowest priority first, until the block fits.
-  const candidates = [
-    [core, loreAlways, loreKeyword, examples, opening, reminder],
-    [core, loreAlways, loreKeyword, opening, reminder],
-    [core, loreAlways, opening, reminder],
-    [core, loreAlways, reminder],
-  ];
+  return { core, loreAlways, loreKeyword, examples, opening, reminder };
+}
+
+/**
+ * Assemble the first candidate that fits the budget (candidates drop optional
+ * parts, lowest priority first); cut the last one when nothing fits.
+ */
+function fitToBudget(head, candidates, budget) {
+  const maxChars = Number.isFinite(budget) ? Math.min(60000, Math.max(2000, Math.round(budget))) : MAX_RENDERED_CHARS;
+  const assemble = (groups) => [...head, ...groups.flat(), '</persona>'].join('\n').replace(/\n{3,}/g, '\n\n');
   let text = '';
   let trimmed = false;
   for (const [index, groups] of candidates.entries()) {
-    text = assemble(groups.flat());
+    text = assemble(groups);
     trimmed = index > 0;
     if (text.length <= maxChars) break;
   }

@@ -174,6 +174,28 @@ check('turn 2 keyword lore applies to the current message', prompt.includes('百
 check('examples stay after turn 1', prompt.includes('示例对话'));
 check('reminder present', prompt.includes('始终保持角色'));
 
+
+// Per-conversation mount + group chat through the real routes.
+const second = await fetch(`${base}/api/dsh/persona/import-file?filename=heron.json`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/octet-stream', 'x-dsh-persona-action': '1' },
+  body: JSON.stringify({ spec: 'chara_card_v2', data: { name: '渡鸦', description: '{{char}} 是信使。', first_mes: '有你的信。' } }),
+}).then((response) => response.json());
+const secondId = second?.imported?.id;
+check('second card imported', typeof secondId === 'string', JSON.stringify(second).slice(0, 200));
+const other = makeAgent('sess-other');
+agentsList.push(other.agent);
+hostScope.emit('agent/created', { agent: other.agent });
+const mounted = await action({ action: 'mountSession', sessionId: 'sess-other', cardIds: [secondId] });
+check('mountSession returns conversation state', mounted?.conversation?.override === true && mounted.conversation.members[0]?.id === secondId, JSON.stringify(mounted?.conversation));
+check('other conversation speaks as its own card', sections.get('sess-other').text().includes('渡鸦 是信使'));
+check('main conversation still global', sections.get('sess-main').text().includes('白鹭') && !sections.get('sess-main').text().includes('渡鸦'));
+await action({ action: 'mountSession', sessionId: 'sess-other', cardIds: [secondId, importedId], groupMode: 'round' });
+const groupPrompt = sections.get('sess-other').text();
+check('group prompt in that conversation', groupPrompt.includes('同时扮演以下 2 个角色') && groupPrompt.includes('轮流'), groupPrompt.slice(0, 400));
+await action({ action: 'followGlobal', sessionId: 'sess-other' });
+check('followGlobal restores global persona', sections.get('sess-other').text().includes('白鹭') && !sections.get('sess-other').text().includes('渡鸦 是信使'));
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -231,7 +253,17 @@ const editOpened = await (async () => {
     await act(async () => { cardsTab.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
     await settle();
   }
-  return clickText('编辑');
+  // Open the editor of 白鹭 (the card with alternate greetings).
+  const editButtons = [...window.document.querySelectorAll('button')].filter((button) => button.textContent.trim() === '编辑');
+  const target = editButtons.find((button) => {
+    let node = button.parentElement;
+    while (node !== null && !/白鹭|渡鸦/.test(node.textContent)) node = node.parentElement;
+    return node !== null && node.textContent.includes('白鹭') && !node.textContent.includes('渡鸦');
+  });
+  if (target === undefined) return false;
+  await act(async () => { target.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle();
+  return true;
 })();
 check('editor opens', editOpened);
 await settle(600);
@@ -239,6 +271,29 @@ check('editor has scenario + reminder sections', text().includes('场景') && te
 check('editor offers greeting choice', text().includes('用哪个开场白') && text().includes('每个对话随机'));
 check('editor preview shows first-turn opening', text().includes('第一条回复'));
 
+
+// Quick panel from the composer chip: mount for this conversation, then add a group member.
+await act(async () => {
+  root.render(React.createElement(React.Fragment, null,
+    React.createElement(components['conversation.input.left'], { sessionId: 'sess-other' }),
+    React.createElement(components['shell.overlay'])));
+});
+await settle();
+const chip = window.document.querySelector('button[aria-label]');
+check('chip shows the global persona', chip?.textContent.includes('白鹭'), chip?.textContent);
+await act(async () => { chip.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+await settle();
+check('quick panel offers scope', text().includes('仅此对话') && text().includes('全局（所有对话）'));
+const heronRow = [...window.document.querySelectorAll('button')].find((button) => button.title === '只挂载「渡鸦」');
+await act(async () => { heronRow.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+await settle();
+check('panel mounted for this conversation only', sections.get('sess-other').text().includes('渡鸦 是信使') && sections.get('sess-main').text().includes('白鹭'));
+const addButton = [...window.document.querySelectorAll('button')].find((button) => button.title === '让「白鹭」加入群聊');
+check('panel offers add to group', addButton !== undefined);
+await act(async () => { addButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+await settle();
+check('group formed from the panel', sections.get('sess-other').text().includes('同时扮演以下 2 个角色'));
+check('chip shows group', window.document.querySelector('button[aria-label]')?.textContent.includes('群聊'), window.document.querySelector('button[aria-label]')?.textContent);
 await act(async () => { root.unmount(); });
 server.close();
 rmSync(dataDir, { recursive: true, force: true });

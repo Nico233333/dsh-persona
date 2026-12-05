@@ -7,9 +7,9 @@
  *     preview / drafts). There is no settings-section copy: this page is the
  *     single entry point.
  *
- * Login is one global state and lives only on the login page. Chat windows show
- * the current persona but never offer a switch: that was the point of retiring
- * the old drawer and the per-session overrides.
+ * The global mount lives on the login page. The composer chip opens a quick
+ * panel that can also mount characters for the current conversation only, or
+ * several at once for a group chat.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-persona',
@@ -125,7 +125,7 @@ window.__ModuleLoader__.load({
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', [ACTION_HEADER]: '1' },
-          body: JSON.stringify({ action, ...(extra ?? {}) }),
+          body: JSON.stringify({ action, sessionId: snapshot.sessionId ?? undefined, ...(extra ?? {}) }),
         });
         const data = await response.json();
         if (!response.ok || data?.ok !== true) throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
@@ -352,13 +352,22 @@ window.__ModuleLoader__.load({
 
       const data = state.data;
       const inherited = data?.inherited !== false;
-      const login = data?.login ?? null;
-      const label = inherited === false ? '不继承' : login?.name ?? '未挂载';
+      const conversation = data?.conversation?.sessionId === sessionId ? data.conversation : null;
+      const members = conversation !== null
+        ? conversation.members
+        : (data?.global?.members ?? (data?.login ? [data.login] : []));
+      const login = members[0] ?? null;
+      const scopeNote = conversation?.override === true ? '（仅此对话）' : '';
+      const label = inherited === false
+        ? '不继承'
+        : members.length === 0
+          ? (conversation?.muted === true ? '此对话无人格' : '未挂载')
+          : members.length === 1 ? login.name : `群聊 · ${members.length} 人`;
       const title = inherited === false
         ? '子会话不继承人格（点击可快速挂载/卸载）'
-        : login === null
+        : members.length === 0
           ? '当前未挂载人格 — 点击快速挂载'
-          : `当前挂载：${login.name} — 点击快速挂载/卸载`;
+          : `当前挂载${scopeNote}：${members.map((member) => member.name).join('、')} — 点击切换`;
 
       return h('button', {
         type: 'button',
@@ -396,6 +405,7 @@ window.__ModuleLoader__.load({
       const [name, setName] = React.useState('');
       const [error, setError] = React.useState(null);
       const [pending, setPending] = React.useState(false);
+      const [scope, setScope] = React.useState('session');
 
       React.useEffect(() => {
         if (!state.quickOpen) {
@@ -412,33 +422,50 @@ window.__ModuleLoader__.load({
 
       if (!state.quickOpen) return null;
       const data = state.data;
-      const login = data?.login ?? null;
+      const conversation = data?.conversation ?? null;
+      const hasConversation = conversation !== null;
+      const activeScope = hasConversation ? scope : 'global';
+      const globalMembers = data?.global?.members ?? (data?.login ? [data.login] : []);
+      const members = activeScope === 'session'
+        ? (conversation?.members ?? [])
+        : globalMembers;
+      const groupMode = (activeScope === 'session' ? conversation?.groupMode : data?.global?.groupMode) ?? 'natural';
       const cards = Array.isArray(data?.cards) ? data.cards : [];
       const busy = state.busy !== null || pending;
+      const memberIds = members.map((member) => member.id);
 
-      const mount = (cardId) => {
+      /** Write the member list for the chosen scope. */
+      const apply = (ids, mode, message) => {
         setPending(true);
-        void act('login', { cardId }).then((result) => {
+        const request = activeScope === 'session'
+          ? act('mountSession', { cardIds: ids, groupMode: mode ?? groupMode })
+          : act('setGlobalMembers', { cardIds: ids, groupMode: mode ?? groupMode });
+        void request.then((result) => {
           setPending(false);
           if (result !== null) {
-            toast(`已挂载：${result.login?.name ?? ''}`);
-            closeQuick();
+            if (message) toast(message);
           } else {
-            setError(getSnapshot().error ?? '挂载失败');
+            setError(getSnapshot().error ?? '操作失败');
           }
         });
       };
-
-      const unmount = () => {
+      const where = activeScope === 'session' ? '（仅此对话）' : '（全局）';
+      const mountOnly = (card) => apply([card.id], undefined, `已挂载${where}：${card.name}`);
+      const addMember = (card) => {
+        if (memberIds.length >= 6) {
+          setError('群聊最多 6 个角色');
+          return;
+        }
+        apply([...memberIds, card.id], undefined, `「${card.name}」加入了群聊${where}`);
+      };
+      const removeMember = (id) => apply(memberIds.filter((member) => member !== id), undefined, null);
+      const unmount = () => apply([], undefined, activeScope === 'session' ? '这个对话不再使用人格' : '已卸载全局人格');
+      const followGlobal = () => {
         setPending(true);
-        void act('logout').then((result) => {
+        void act('followGlobal').then((result) => {
           setPending(false);
-          if (result !== null) {
-            toast('已卸载人格');
-            closeQuick();
-          } else {
-            setError(getSnapshot().error ?? '卸载失败');
-          }
+          if (result !== null) toast('这个对话改回跟随全局');
+          else setError(getSnapshot().error ?? '操作失败');
         });
       };
 
@@ -454,11 +481,21 @@ window.__ModuleLoader__.load({
           if (message !== null) {
             setError(message);
           } else {
-            toast(`已挂载：${getSnapshot().data?.login?.name ?? value}`);
+            toast(`已挂载（全局）：${getSnapshot().data?.login?.name ?? value}`);
             closeQuick();
           }
         });
       };
+
+      const scopeButton = (key, label) => h('button', {
+        type: 'button',
+        onClick: () => setScope(key),
+        style: {
+          ...buttonStyle(activeScope === key ? 'primary' : 'ghost'),
+          flex: '1 1 0',
+          fontSize: 12,
+        },
+      }, label);
 
       return h('div', {
         style: { position: 'fixed', inset: 0, zIndex: 40, pointerEvents: 'auto' },
@@ -472,9 +509,9 @@ window.__ModuleLoader__.load({
           position: 'absolute',
           left: 24,
           bottom: 110,
-          width: 330,
+          width: 350,
           maxWidth: 'calc(100vw - 48px)',
-          maxHeight: '62vh',
+          maxHeight: '70vh',
           overflowY: 'auto',
           background: COLORS.surface,
           color: COLORS.text,
@@ -497,43 +534,89 @@ window.__ModuleLoader__.load({
           'aria-label': '关闭',
         }, '×')),
 
-      login === null
-        ? h('div', { style: { fontSize: 12, color: COLORS.muted } }, '当前未挂载人格。')
-        : h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-          avatarCircle(login.name, 30),
-          h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
-            h('div', { style: { fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, login.name),
-            h('div', { style: { fontSize: 11, color: COLORS.faint } }, '已挂载')),
-          h('button', { type: 'button', disabled: busy, style: buttonStyle('ghost'), onClick: unmount }, '卸载')),
+      hasConversation
+        ? h('div', { style: { display: 'flex', gap: 6 } }, scopeButton('session', '仅此对话'), scopeButton('global', '全局（所有对话）'))
+        : null,
+      activeScope === 'session' && conversation?.override !== true
+        ? h('div', { style: { fontSize: 11, color: COLORS.faint } }, '这个对话目前跟随全局；在这里挂载后只影响这个对话。')
+        : null,
 
-      h('div', { style: { fontSize: 12, color: COLORS.muted, marginTop: 4 } }, '快速挂载'),
-      cards.length === 0
-        ? h('div', { style: { fontSize: 12, color: COLORS.faint } }, '没有其他卡片；到「人格」页新建或导入。')
-        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 200, overflowY: 'auto' } },
-          cards
-            .filter((card) => card.id !== login?.id)
-            .map((card) => h('button', {
-              key: card.id,
+      members.length === 0
+        ? h('div', { style: { fontSize: 12, color: COLORS.muted } },
+          activeScope === 'session' && conversation?.muted === true ? '这个对话不使用人格。' : '当前未挂载人格。')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          ...members.map((member) => h('div', { key: member.id, style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            avatarCircle(member.name, 26, member.avatar),
+            h('div', { style: { flex: '1 1 auto', minWidth: 0, fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, member.name),
+            h('button', {
               type: 'button',
               disabled: busy,
-              onClick: () => mount(card.id),
-              style: {
-                ...buttonStyle('ghost'),
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                justifyContent: 'flex-start',
-                padding: '4px 6px',
-                textAlign: 'left',
-              },
+              style: buttonStyle('ghost'),
+              title: members.length > 1 ? '移出群聊' : '卸载',
+              onClick: () => removeMember(member.id),
+            }, members.length > 1 ? '移出' : '卸载'))),
+          members.length > 1
+            ? field('发言顺序', h('select', {
+              value: groupMode,
+              disabled: busy,
+              onChange: (event) => apply(memberIds, event.target.value, null),
+              style: { ...inputStyle(), fontSize: 12 },
             },
-            avatarCircle(card.name, 22),
-            h('span', { style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, card.name)))),
+            h('option', { value: 'natural' }, '按情境（被点名的先说）'),
+            h('option', { value: 'round' }, '轮流发言')))
+            : null),
+
+      h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+        activeScope === 'session' && conversation?.override === true
+          ? h('button', { type: 'button', disabled: busy, style: { ...buttonStyle('ghost'), fontSize: 12 }, onClick: followGlobal }, '改回跟随全局')
+          : null,
+        activeScope === 'session' && conversation?.muted !== true
+          ? h('button', { type: 'button', disabled: busy, style: { ...buttonStyle('ghost'), fontSize: 12 }, onClick: unmount }, '此对话不用人格')
+          : null,
+        activeScope === 'global' && members.length > 0
+          ? h('button', { type: 'button', disabled: busy, style: { ...buttonStyle('ghost'), fontSize: 12 }, onClick: unmount }, '全部卸载')
+          : null),
+
+      h('div', { style: { fontSize: 12, color: COLORS.muted, marginTop: 4 } }, '挂载 / 加入群聊'),
+      cards.length === 0
+        ? h('div', { style: { fontSize: 12, color: COLORS.faint } }, '还没有卡片；到「人格」页新建或导入。')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 220, overflowY: 'auto' } },
+          cards
+            .filter((card) => !memberIds.includes(card.id))
+            .map((card) => h('div', { key: card.id, style: { display: 'flex', alignItems: 'center', gap: 6 } },
+              h('button', {
+                type: 'button',
+                disabled: busy,
+                title: `只挂载「${card.name}」`,
+                onClick: () => mountOnly(card),
+                style: {
+                  ...buttonStyle('ghost'),
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  justifyContent: 'flex-start',
+                  padding: '4px 6px',
+                  textAlign: 'left',
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                },
+              },
+              avatarCircle(card.name, 22, card.avatar),
+              h('span', { style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, card.name)),
+              members.length > 0
+                ? h('button', {
+                  type: 'button',
+                  disabled: busy,
+                  title: `让「${card.name}」加入群聊`,
+                  onClick: () => addMember(card),
+                  style: { ...buttonStyle('ghost'), fontSize: 12, padding: '4px 8px' },
+                }, '＋ 群聊')
+                : null))),
 
       h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
         h('input', {
           value: name,
-          placeholder: '输入人格名回车挂载；贴长文会新建并挂载',
+          placeholder: '输入人格名回车挂载（全局）；贴长文会新建并挂载',
           onChange: (event) => { setName(event.target.value); setError(null); },
           onKeyDown: (event) => { if (event.key === 'Enter') mountByName(); },
           style: { ...inputStyle(), fontSize: 12 },
@@ -734,7 +817,8 @@ window.__ModuleLoader__.load({
     }
 
     function LoginHero(props) {
-      const { login, loginAt, busy, onLogout } = props;
+      const { login, loginAt, busy, onLogout, members } = props;
+      const others = (Array.isArray(members) ? members : []).filter((member) => member.id !== login?.id);
       if (login === null) {
         return h('div', {
           style: {
@@ -765,6 +849,10 @@ window.__ModuleLoader__.load({
           smallLabel('已挂载', COLORS.success)),
         login.description
           ? h('div', { style: { font, fontSize: 12, color: COLORS.muted, marginTop: 4 } }, login.description)
+          : null,
+        others.length > 0
+          ? h('div', { style: { font, fontSize: 12, color: COLORS.text, marginTop: 4 } },
+            `群聊成员：${[login.name, ...others.map((member) => member.name)].join('、')}`)
           : null,
         h('div', { style: { font, fontSize: 11, color: COLORS.faint, marginTop: 4 } },
           loginAt ? `挂载于 ${new Date(loginAt).toLocaleString()}` : '已挂载')),
@@ -1135,6 +1223,7 @@ window.__ModuleLoader__.load({
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } },
               h(LoginHero, {
                 login,
+                members: data?.global?.members ?? [],
                 loginAt: data?.loginAt ?? null,
                 busy,
                 onLogout: () => void act('logout').then((result) => {
