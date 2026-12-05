@@ -6,7 +6,7 @@ import { PersonaStore } from './lib/store.js';
 import { parseCard, renderPersona, renderGroup, selectLore, splitGreetings, joinGreetings, normalizeOptions, serializeCard } from './lib/cards.js';
 import { extractPngCardText, isPng, placeholderPng } from './lib/png.js';
 import { avatarCrop, imageSize } from './lib/image.js';
-import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards, conversationContext } from './index.js';
+import { repairJson, enrichReasonText, renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards, conversationContext } from './index.js';
 import { extractDocxText } from './lib/docx.js';
 import { StoryStore, activeSituation, conditionVars, detectOoc, evalCondition, normalizeState, parseConditions, parseSituations } from './lib/story.js';
 import { extractDocument } from './lib/ingest.js';
@@ -927,6 +927,15 @@ source:
     check('archived version carries its growth label', versions.length === 1 && versions[0].label === '成长：被救了一次', JSON.stringify(versions));
   }
   check('parent found by anchors', storyStore.findParentByAnchors(['u1', 'u2'], 'other') === 'root');
+
+  // Model JSON repair: fences, raw newlines, trailing commas, cut-off replies.
+  const roundTrip = (text) => { try { return JSON.parse(repairJson(text)); } catch { return null; } };
+  check('repair raw newline in string', roundTrip('{"a":"x\ny"}')?.a === 'x\ny');
+  check('repair trailing commas', roundTrip('{"a":[1,2,],"b":3,}')?.a.length === 2);
+  check('repair cut-off string', roundTrip('{"sections":{"identity":"岁之代理人，掌管')?.sections?.identity === '岁之代理人，掌管');
+  check('repair cut-off after key', JSON.stringify(roundTrip('{"sections":{"style":"冷"},"lore":[{"title":"岁","content"')) === '{"sections":{"style":"冷"},"lore":[{"title":"岁"}]}', repairJson('{"sections":{"style":"冷"},"lore":[{"title":"岁","content"'));
+  check('repair ignores trailing prose', roundTrip('{"a":1} 以上是结果')?.a === 1);
+  check('readable enrich reasons', enrichReasonText('ai-invalid').includes('卡片没有被改动') && enrichReasonText('weird').includes('weird'));
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {

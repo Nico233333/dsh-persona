@@ -4,6 +4,18 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Web enrichment failed with `ai-invalid` on long cards**: the prompt sent
+  the whole card (example dialogue, every greeting), and the model's reply was
+  cut off by the 3072-token output limit or came back fenced / with raw
+  newlines, so it could not be parsed. Enrichment now sends only the sections
+  it may fill, asks for a shorter reply with a 6144-token limit, repairs common
+  JSON breakage (unclosed fences, raw newlines, trailing commas, a cut-off
+  reply), and retries once.
+- Enrichment failures show a readable explanation instead of a code.
+
 ## [2.2.0] — 2026-12-05
 
 ### Added
