@@ -40,6 +40,19 @@ All notable changes to **dsh-persona**. The format follows
   - **Timeline**: versions (restorable, now 30 kept), growth decisions and
     memories in one list in the editor.
 
+### Fixed
+- **Persona page layout**: the one-sentence creator sat inside the cards
+  toolbar and wrapped; it now has its own row. Card tiles keep their buttons
+  on one row: 「导出」 is a small menu instead of a native select (which sized
+  itself to the longest option and took the host's form styling), and short
+  button labels no longer break one character per line.
+- **Composer chip with the persona page open**: the page polls the global
+  state, which erased the chip's conversation (the relationship badge
+  vanished) and made the quick panel's 「仅此对话」 actions lose their
+  conversation. The chip's conversation and each conversation's mount are now
+  kept apart from the page's state.
+- Switching a conversation's cast clears a stale out-of-character flag.
+
 ## [2.1.0] — unreleased
 
 ### Added

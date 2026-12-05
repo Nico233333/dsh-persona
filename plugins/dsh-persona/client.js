@@ -37,6 +37,12 @@ window.__ModuleLoader__.load({
       tab: 'cards',
       quickOpen: false,
       quickTab: 'mount',
+      // The conversation the composer chip / quick panel belong to, and the
+      // last known mount of each conversation. Kept apart from `data` because
+      // the persona page polls the global state (no conversation) and would
+      // otherwise erase both.
+      chatSessionId: null,
+      conversations: {},
     };
     let inflight = null;
     let layoutApi = null;
@@ -58,6 +64,13 @@ window.__ModuleLoader__.load({
     function patch(next) {
       snapshot = { ...snapshot, ...next };
       emit();
+    }
+
+    /** Remember a conversation's mount from any state payload that carries one. */
+    function rememberConversation(data) {
+      const conversation = data?.conversation;
+      if (conversation === null || conversation === undefined || typeof conversation.sessionId !== 'string') return {};
+      return { conversations: { ...snapshot.conversations, [conversation.sessionId]: conversation } };
     }
 
     function useStore() {
@@ -102,13 +115,18 @@ window.__ModuleLoader__.load({
       if (inflight !== null) {
         try { await inflight; } catch { /* reported below */ }
       }
-      patch({ loading: true, error: null, sessionId: sessionId ?? null });
+      patch({
+        loading: true,
+        error: null,
+        sessionId: sessionId ?? null,
+        ...(typeof sessionId === 'string' ? { chatSessionId: sessionId } : {}),
+      });
       inflight = (async () => {
         const response = await fetch(stateUrl(sessionId), { cache: 'no-store', credentials: 'same-origin' });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         if (data?.ok !== true) throw new Error(data?.error ?? 'state-load-failed');
-        patch({ data, loading: false, error: null });
+        patch({ data, loading: false, error: null, ...rememberConversation(data) });
         return data;
       })();
       try {
@@ -128,11 +146,11 @@ window.__ModuleLoader__.load({
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', [ACTION_HEADER]: '1' },
-          body: JSON.stringify({ action, sessionId: snapshot.sessionId ?? undefined, ...(extra ?? {}) }),
+          body: JSON.stringify({ action, sessionId: snapshot.chatSessionId ?? undefined, ...(extra ?? {}) }),
         });
         const data = await response.json();
         if (!response.ok || data?.ok !== true) throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
-        patch({ data, busy: null, error: null });
+        patch({ data, busy: null, error: null, ...rememberConversation(data) });
         return data;
       } catch (error) {
         patch({ busy: null, error: String(error?.message ?? error) });
@@ -287,6 +305,10 @@ window.__ModuleLoader__.load({
         padding: '4px 10px',
         cursor: 'pointer',
         lineHeight: 1.4,
+        // Short CJK labels must never break one character per line in a
+        // narrow tile or panel.
+        whiteSpace: 'nowrap',
+        flexShrink: 0,
       };
       if (kind === 'primary') {
         return { ...base, background: COLORS.accent, borderColor: COLORS.accent, color: '#fff' };
@@ -440,7 +462,7 @@ window.__ModuleLoader__.load({
 
       const data = state.data;
       const inherited = data?.inherited !== false;
-      const conversation = data?.conversation?.sessionId === sessionId ? data.conversation : null;
+      const conversation = typeof sessionId === 'string' ? state.conversations[sessionId] ?? null : null;
       const members = conversation !== null
         ? conversation.members
         : (data?.global?.members ?? (data?.login ? [data.login] : []));
@@ -467,7 +489,7 @@ window.__ModuleLoader__.load({
           display: 'inline-flex',
           alignItems: 'center',
           gap: 6,
-          maxWidth: 168,
+          maxWidth: 300,
           padding: '3px 8px',
           borderRadius: 999,
           border: `1px solid ${COLORS.border}`,
@@ -480,7 +502,7 @@ window.__ModuleLoader__.load({
       },
       avatarCircle(inherited === false ? '禁' : login?.name ?? '空', 18),
       h('span', {
-        style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 },
+        style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, minWidth: 0, maxWidth: 140 },
       }, label),
       storyBadge(conversation?.story ?? null, sessionId));
     }
@@ -511,7 +533,7 @@ window.__ModuleLoader__.load({
           event.stopPropagation();
           openQuick(sessionId, 'story');
         },
-        style: { display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 11, color: COLORS.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 120 },
+        style: { display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 11, color: COLORS.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 140, flex: '0 1 auto' },
       },
       story.ooc ? h('span', { style: { color: COLORS.warn, fontWeight: 600 } }, '⚠出戏') : null,
       parts.length > 0 ? h('span', null, parts.join(' · ')) : null);
@@ -748,7 +770,7 @@ window.__ModuleLoader__.load({
 
       if (!state.quickOpen) return null;
       const data = state.data;
-      const conversation = data?.conversation ?? null;
+      const conversation = typeof state.chatSessionId === 'string' ? state.conversations[state.chatSessionId] ?? null : null;
       const hasConversation = conversation !== null;
       const activeScope = hasConversation ? scope : 'global';
       const globalMembers = data?.global?.members ?? (data?.login ? [data.login] : []);
@@ -1178,11 +1200,11 @@ window.__ModuleLoader__.load({
       };
       return h('div', {
         style: {
-          display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap',
+          display: 'flex', gap: 8, alignItems: 'center', flexWrap: compact ? 'nowrap' : 'wrap',
           ...(compact ? {} : { padding: 12, border: `1px solid ${COLORS.border}`, borderRadius: 10, background: COLORS.layer }),
         },
       },
-      compact ? null : h('span', { style: { font, fontSize: 13, fontWeight: 600, color: COLORS.text } }, '一句话捏人'),
+      h('span', { style: { font, fontSize: compact ? 12 : 13, fontWeight: 600, color: compact ? COLORS.muted : COLORS.text, whiteSpace: 'nowrap', flex: '0 0 auto' } }, '一句话捏人'),
       h('input', {
         type: 'text',
         value: idea,
@@ -1192,12 +1214,12 @@ window.__ModuleLoader__.load({
         'aria-label': '一句话描述角色',
         onChange: (event) => setIdea(event.target.value),
         onKeyDown: (event) => { if (event.key === 'Enter') run(); },
-        style: { ...inputStyle(), flex: '1 1 220px', minWidth: 0 },
+        style: { ...inputStyle(), flex: '1 1 220px', width: 'auto', minWidth: 0 },
       }),
       h('button', {
         type: 'button',
         disabled: pending || idea.trim().length === 0,
-        style: buttonStyle('primary'),
+        style: { ...buttonStyle('primary'), whiteSpace: 'nowrap', flex: '0 0 auto' },
         onClick: run,
       }, pending ? '捏人中…' : '捏一个'));
     }
@@ -1536,7 +1558,7 @@ window.__ModuleLoader__.load({
 
       const cardsToolbar = h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
         h('button', { type: 'button', style: buttonStyle('primary'), onClick: () => setEditing('__new__') }, '＋ 新建'),
-        h(IdeaCreator, { compact: true, onCreated: (draftId) => { if (typeof draftId === 'string') setEditing(draftId); } }),
+
         h('button', { type: 'button', style: buttonStyle(), onClick: () => fileInputRef.current?.click() }, '导入文件'),
         h('input', {
           ref: fileInputRef,
@@ -1716,6 +1738,7 @@ window.__ModuleLoader__.load({
               onDrop: (event) => { void onDropFiles(event); },
             },
               cardsToolbar,
+              h(IdeaCreator, { compact: true, onCreated: (draftId) => { if (typeof draftId === 'string') setEditing(draftId); } }),
               selectedCards.length > 0
                 ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                   h('span', { style: { font, fontSize: 11, color: COLORS.muted } }, `已选 ${selectedCards.length} 张`),
@@ -2426,8 +2449,6 @@ window.__ModuleLoader__.load({
           ? h(TimelinePanel, { timeline, onClose: () => setHistoryOpen(false), onRestore: restoreVersion, onDecide: decideGrowth })
           : null,
 
-        !isNew && !isDraftCard ? h(CardUserFields, { cardId }) : null,
-
         workAsk
           ? h('div', {
             style: {
@@ -2492,6 +2513,7 @@ window.__ModuleLoader__.load({
               onChange: (event) => patchSection(key, event.target.value),
               style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
             }))),
+            !isNew && !isDraftCard ? h(CardUserFields, { cardId }) : null,
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                 h('span', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -2638,8 +2660,9 @@ window.__ModuleLoader__.load({
           display: 'flex',
           flexDirection: 'column',
           gap: 6,
-          minWidth: 200,
-          flex: '1 1 200px',
+          minWidth: 230,
+          flex: '1 1 230px',
+          boxSizing: 'border-box',
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -2654,14 +2677,14 @@ window.__ModuleLoader__.load({
         isLogin ? smallLabel('已挂载', COLORS.success) : null),
       card.description ? h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, card.description) : null,
       h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
-        (card.tags ?? []).map((tag) => smallLabel(tag)),
+        (card.tags ?? []).map((tag) => h(React.Fragment, { key: tag }, smallLabel(tag))),
         smallLabel(`用过 ${card.activations ?? 0} 次`),
         card.loreCount > 0 ? smallLabel(`设定 ${card.loreCount} 条`, COLORS.warn) : null),
       card.updatedAt
         ? h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
           `修改于 ${new Date(card.updatedAt).toLocaleString()}`)
         : null,
-      h('div', { style: { display: 'flex', gap: 6, marginTop: 2, flexWrap: 'wrap' } },
+      h('div', { style: { display: 'flex', gap: 4, marginTop: 'auto', paddingTop: 2, alignItems: 'center', flexWrap: 'wrap', rowGap: 6 } },
         isLogin
           ? h('span', { style: { font, fontSize: 12, color: COLORS.success, padding: '4px 2px' } }, '当前挂载中')
           : h('button', {
@@ -2672,30 +2695,71 @@ window.__ModuleLoader__.load({
           }, '挂载'),
         h('button', {
           type: 'button',
-          style: buttonStyle('ghost'),
+          style: { ...buttonStyle('ghost'), padding: '4px 6px' },
           onClick: () => onEdit(card.id),
         }, '编辑'),
-        h('select', {
-          disabled: busy,
-          value: '',
-          title: '导出这张卡',
-          onChange: (event) => {
-            const format = event.target.value;
-            event.target.value = '';
-            if (format.length > 0) onExport(card, format);
-          },
-          style: { ...buttonStyle('ghost'), width: 'auto', cursor: 'pointer' },
-        },
-        h('option', { value: '' }, '导出…'),
-        h('option', { value: 'png' }, '酒馆角色卡 PNG'),
-        h('option', { value: 'json' }, '酒馆 JSON（V2）'),
-        h('option', { value: 'markdown' }, 'Markdown 卡')),
+        h(ExportMenu, { disabled: busy, onPick: (format) => onExport(card, format) }),
         h('button', {
           type: 'button',
           disabled: busy,
-          style: buttonStyle('danger'),
+          style: { ...buttonStyle('danger'), marginLeft: 'auto', flex: '0 0 auto' },
           onClick: () => onDelete(card),
         }, '删除')));
+    }
+
+    const EXPORT_FORMATS = [['png', '酒馆角色卡 PNG'], ['json', '酒馆 JSON（V2）'], ['markdown', 'Markdown 卡']];
+
+    /**
+     * A small 「导出」 button with its own menu. A native select sizes itself
+     * to the longest option and inherits the host's form styling, which pushed
+     * the tile's buttons onto two rows.
+     */
+    function ExportMenu(props) {
+      const { disabled, onPick } = props;
+      const [open, setOpen] = React.useState(false);
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const close = () => setOpen(false);
+        const onKey = (event) => { if (event.key === 'Escape') setOpen(false); };
+        window.addEventListener('click', close);
+        window.addEventListener('keydown', onKey);
+        return () => {
+          window.removeEventListener('click', close);
+          window.removeEventListener('keydown', onKey);
+        };
+      }, [open]);
+      return h('span', { style: { position: 'relative', flex: '0 0 auto' } },
+        h('button', {
+          type: 'button',
+          disabled,
+          title: '导出这张卡',
+          'aria-haspopup': 'menu',
+          'aria-expanded': open,
+          style: { ...buttonStyle('ghost'), padding: '4px 6px' },
+          onClick: (event) => {
+            event.stopPropagation();
+            setOpen(!open);
+          },
+        }, '导出 ▾'),
+        open
+          ? h('div', {
+            role: 'menu',
+            style: {
+              position: 'absolute', left: 0, bottom: 'calc(100% + 4px)', zIndex: 20, minWidth: 150,
+              background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 8,
+              boxShadow: '0 6px 20px rgba(0,0,0,0.14)', padding: 4, display: 'flex', flexDirection: 'column',
+            },
+          }, ...EXPORT_FORMATS.map(([format, label]) => h('button', {
+            key: format,
+            type: 'button',
+            role: 'menuitem',
+            style: { ...buttonStyle('ghost'), textAlign: 'left', color: COLORS.text, whiteSpace: 'nowrap' },
+            onClick: () => {
+              setOpen(false);
+              onPick(format);
+            },
+          }, label)))
+          : null);
     }
 
     // ---------------------------------------------------------------------
