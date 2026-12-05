@@ -15,7 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
-import { renderPersona, selectLore } from './lib/cards.js';
+import { SECTION_KEYS, normalizeOptions, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
 import { readFileSync, statSync } from 'node:fs';
 
@@ -30,7 +30,6 @@ const BUILD_AT = new Date().toISOString();
 const PERSONA_SECTION_ORDER = 1;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const CARD_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
-const SECTION_KEYS = ['identity', 'personality', 'style', 'examples', 'boundaries', 'opening'];
 
 /** Host plugin metadata: the core prompt registry is a hard dependency. */
 export const inject = ['systemPrompt'];
@@ -80,6 +79,88 @@ function userTextOf(messages) {
     }
   }
   return parts.join('\n').trim();
+}
+
+/** @param {any} message @returns {string} plain text blocks of one message. */
+function messageText(message) {
+  if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) return '';
+  return message.content
+    .filter((block) => block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Read what a conversation has said so far, for the persona block: the text of
+ * the last `depth` user turns (and the replies between them) for keyword lore,
+ * and whether the character has replied yet (the opening greeting is only
+ * delivered before the first reply).
+ *
+ * The prompt is assembled before the new user message is written to the
+ * session, so the caller passes that pending message separately.
+ *
+ * @param {any} agent live agent.
+ * @param {string|undefined} pending the user message about to enter this turn.
+ * @param {number} depth user turns to look back (0 = only the pending message).
+ * @returns {{ recentText: string|undefined, firstTurn: boolean }}
+ */
+export function conversationContext(agent, pending, depth) {
+  const parts = [];
+  let firstTurn = false;
+  let readable = false;
+  try {
+    const session = agent?.session;
+    const events = typeof session?.ownEvents === 'function' ? session.ownEvents() : null;
+    if (Array.isArray(events)) {
+      readable = true;
+      let sawReply = Number(session.inheritedEventCount) > 0;
+      let users = 0;
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event?.type === 'assistant/message') {
+          const text = messageText(event.data?.message);
+          if (text.length > 0) {
+            sawReply = true;
+            if (users < depth) parts.unshift(text);
+          }
+        } else if (event?.type === 'user/message') {
+          if (users < depth) {
+            const text = messageText(event.data);
+            if (text.length > 0) parts.unshift(text);
+          }
+          users += 1;
+        }
+        if (sawReply && users >= depth) break;
+      }
+      firstTurn = !sawReply;
+    }
+  } catch {
+    readable = false;
+  }
+  if (!readable) firstTurn = false;
+  if (typeof pending === 'string' && pending.trim().length > 0) parts.push(pending.trim());
+  const recentText = parts.join('\n').slice(-12000);
+  return { recentText: recentText.length > 0 ? recentText : undefined, firstTurn };
+}
+
+/**
+ * Render options for one card under the current preferences.
+ * @param {Record<string, any>} card
+ * @param {Record<string, any>} config store config.
+ * @param {Record<string, any>} [extra] per-call overrides.
+ */
+function renderOptionsFor(card, config, extra = {}) {
+  const options = normalizeOptions(card?.options);
+  return {
+    includeExamples: options.examples !== 'off',
+    openingMode: options.opening,
+    firstTurn: true,
+    userName: config?.userName ?? '',
+    userPersona: config?.userPersona ?? '',
+    maxChars: config?.maxRenderedChars,
+    ...extra,
+  };
 }
 
 /** @param {import('node:http').ServerResponse} res @param {number} status @param {unknown} payload */
@@ -163,8 +244,9 @@ function cardSummary(card, stats) {
     avatar: card.avatar ?? '',
     activations: stats[card.id]?.activations ?? 0,
     lastActivatedAt: stats[card.id]?.lastActivatedAt ?? null,
-    examples: card.options?.examples ?? 'once',
-    opening: card.options?.opening ?? 'context',
+    examples: card.options?.examples ?? 'always',
+    opening: card.options?.opening ?? 'first',
+    greetings: splitGreetings(card.sections?.opening).length,
     createdAt: card.createdAt ?? null,
     updatedAt: card.updatedAt ?? null,
     loreCount: Array.isArray(card.lore) ? card.lore.length : 0,
@@ -447,8 +529,8 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
     '1. 只使用资料里的信息，不要编造；缺失字段留空字符串。',
     '2. 把世界观/背景/规则整理进 lore（背景类用 mode=always，角色或事件类用 mode=keyword 并给触发词）。',
     '3. 不要遗漏资料里的重要设定，也不要混入资料之外的内容。',
-    '4. 输出格式：{"name":"...","description":"一句话","tags":["..."],"identity":"身份与背景","personality":"性格与行为准则","style":"语言风格","boundaries":"禁忌与边界","opening":"开场白","lore":[{"title":"...","keys":["..."],"content":"..."}]}',
-    '5. identity 最多 1200 字，其它分节最多 600 字；lore 最多 8 条、每条最多 500 字。只输出 JSON，不要解释。',
+    '4. 输出格式：{"name":"...","description":"一句话","tags":["..."],"identity":"身份与背景","personality":"性格与行为准则","style":"语言风格","scenario":"场景（所处情境，没有就留空）","boundaries":"禁忌与边界","examples":"示例对话（原文有才写，保留原样）","opening":"开场白（原文有才写，保留原样）","reminder":"每轮提醒（原文有才写）","lore":[{"title":"...","keys":["..."],"content":"..."}]}',
+    '5. identity 最多 1200 字，examples 与 opening 最多 1500 字，其它分节最多 600 字；lore 最多 8 条、每条最多 500 字。保留 {{user}} / {{char}} 占位符原样。只输出 JSON，不要解释。',
     '6. JSON 顶层额外返回：subject（角色名）、work（所属作品；原创或未知留空）、needsSupplement（仅当角色明确出自知名动漫/游戏/影视/小说且卡内信息不足时为 true）、searchQueries（最多3条用于检索官方资料的查询词）。',
   ].join('\n');
   let reply;
@@ -464,7 +546,7 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
     return { ok: false, message: `AI 没有返回可解析的人格卡（${String(reply ?? '').length} 字符）：${preview}` };
   }
   const sections = {};
-  for (const key of ['identity', 'personality', 'style', 'boundaries', 'opening']) {
+  for (const key of SECTION_KEYS) {
     const value = parsed[key];
     if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
   }
@@ -807,6 +889,22 @@ async function promoteWithEnrichment(deps, store, draftId, options = {}) {
 }
 
 /**
+ * Whether a parsed JSON is a real single-character card (SillyTavern V2/V3 or
+ * a bare V1 object with the usual fields). Those are already structured, so
+ * they are mapped field by field instead of being rewritten by the model,
+ * which would shorten greetings and drop example dialogue.
+ * @param {{ data: any }|null} inspection
+ * @returns {boolean}
+ */
+function isCharacterCard(inspection) {
+  const data = inspection?.data;
+  if (data === null || typeof data !== 'object' || typeof data.name !== 'string' || data.name.trim().length === 0) return false;
+  const filled = ['description', 'personality', 'first_mes', 'mes_example', 'scenario']
+    .filter((key) => typeof data[key] === 'string' && data[key].trim().length > 0);
+  return filled.length >= 1;
+}
+
+/**
  * Import one already-classified upload. Group cards split into drafts; every
  * other kind is normalized by the current model first, with a deterministic
  * fallback only when the model is unavailable or its output is unusable.
@@ -846,7 +944,7 @@ async function importOne(deps, extraction, filename, options) {
         return { aiSplit: { drafts: split.drafts, background: split.background, characterNames: inspection.characterNames } };
       }
       aiWarning = split.message ?? 'AI 拆卡失败';
-    } else {
+    } else if (inspection === null || !isCharacterCard(inspection)) {
       const digest = inspection !== null ? deps.store.cardDigest(inspection) : sourceText;
       const normalized = await aiNormalizeCard(deps.ctx, deps.store, digest, { filename, avatar, sources: [] });
       if (normalized.ok === true) {
@@ -941,11 +1039,13 @@ async function applyAction(deps, body) {
           }
           return { ok: false, error: 'ai-split-failed', message: split.message ?? 'AI 拆卡失败' };
         }
-        const source = inspection !== null ? store.cardDigest(inspection) : input;
-        const normalized = await aiNormalizeCard(deps.ctx, store, source, { filename: '登录页输入' });
-        if (normalized.ok === true) {
-          store.setGlobal(normalized.card.id);
-          break;
+        if (inspection === null || !isCharacterCard(inspection)) {
+          const source = inspection !== null ? store.cardDigest(inspection) : input;
+          const normalized = await aiNormalizeCard(deps.ctx, store, source, { filename: '登录页输入' });
+          if (normalized.ok === true) {
+            store.setGlobal(normalized.card.id);
+            break;
+          }
         }
         const imported = store.importText({ text: input, filename: '登录页输入' });
         store.setGlobal(imported.card.id);
@@ -1169,7 +1269,7 @@ function publicCard(card) {
     avatar: card.avatar ?? '',
     draft: card.draft === true,
     sources: Array.isArray(card.sources) ? card.sources : [],
-    options: card.options ?? { examples: 'once', opening: 'context' },
+    options: normalizeOptions(card.options),
     source: card.source ?? null,
     createdAt: card.createdAt ?? null,
     updatedAt: card.updatedAt ?? null,
@@ -1221,10 +1321,7 @@ function normalizeCardInput(input) {
       tags,
       sections,
       lore,
-      options: {
-        examples: ['once', 'always', 'off'].includes(input.options?.examples) ? input.options.examples : 'once',
-        opening: input.options?.opening === 'off' ? 'off' : 'context',
-      },
+      options: normalizeOptions(input.options),
     },
   };
 }
@@ -1236,16 +1333,13 @@ function normalizeCardInput(input) {
  * @param {string} [userText] optional simulated user message for keyword lore.
  * @param {number} [maxChars] rendered-size budget from the live config.
  */
-export function renderPreviewCard(input, userText, maxChars) {
+export function renderPreviewCard(input, userText, maxChars, config = {}) {
   const sections = {};
   for (const key of SECTION_KEYS) {
     const value = input?.sections?.[key];
     if (typeof value === 'string' && value.trim().length > 0) sections[key] = value.trim();
   }
-  const options = {
-    examples: ['once', 'always', 'off'].includes(input?.options?.examples) ? input.options.examples : 'once',
-    opening: input?.options?.opening === 'off' ? 'off' : 'context',
-  };
+  const options = normalizeOptions(input?.options);
   const lore = Array.isArray(input?.lore)
     ? input.lore
       .filter((entry) => entry !== null && typeof entry === 'object'
@@ -1265,12 +1359,7 @@ export function renderPreviewCard(input, userText, maxChars) {
     lore,
   };
   const simulated = typeof userText === 'string' && userText.trim().length > 0 ? userText : undefined;
-  const text = renderPersona(card, {
-    includeExamples: options.examples !== 'off',
-    includeOpening: options.opening !== 'off',
-    userText: simulated,
-    maxChars,
-  });
+  const text = renderPersona(card, renderOptionsFor(card, config, { userText: simulated, maxChars }));
   return {
     text,
     chars: text.length,
@@ -1312,11 +1401,7 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 200, { ok: true, text: '', effective: null });
         return;
       }
-      const text = renderPersona(card, {
-        includeExamples: card.options?.examples !== 'off',
-        includeOpening: card.options?.opening !== 'off',
-        maxChars: deps.store.config().maxRenderedChars,
-      });
+      const text = renderPersona(card, renderOptionsFor(card, deps.store.config()));
       sendJson(res, 200, { ok: true, text, effective });
       return;
     }
@@ -1331,11 +1416,7 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 404, { ok: false, error: 'card-not-found' });
         return;
       }
-      const text = renderPersona(card, {
-        includeExamples: card.options?.examples !== 'off',
-        includeOpening: card.options?.opening !== 'off',
-        maxChars: deps.store.config().maxRenderedChars,
-      });
+      const text = renderPersona(card, renderOptionsFor(card, deps.store.config()));
       sendJson(res, 200, {
         ok: true,
         card: publicCard(card),
@@ -1401,6 +1482,7 @@ async function handleRequest(deps, req, res) {
           body.card,
           typeof body.userText === 'string' ? body.userText : undefined,
           deps.store.config().maxRenderedChars,
+          deps.store.config(),
         ),
       });
       return;
@@ -1424,14 +1506,27 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
         return;
       }
-      const format = url.searchParams.get('format') === 'json' ? 'json' : 'markdown';
+      const requested = url.searchParams.get('format');
+      const format = requested === 'json' || requested === 'png' ? requested : 'markdown';
       try {
-        const exported = format === 'json' ? deps.store.exportSillyTavern(id) : deps.store.exportText(id);
-        const body = Buffer.from(exported.text, 'utf8');
+        let body;
+        let filename;
+        let type;
+        if (format === 'png') {
+          const exported = deps.store.exportPng(id);
+          body = exported.data;
+          filename = exported.filename;
+          type = 'image/png';
+        } else {
+          const exported = format === 'json' ? deps.store.exportSillyTavern(id) : deps.store.exportText(id);
+          body = Buffer.from(exported.text, 'utf8');
+          filename = exported.filename;
+          type = format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8';
+        }
         res.writeHead(200, {
-          'Content-Type': format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8',
+          'Content-Type': type,
           'Content-Length': body.length,
-          'Content-Disposition': `attachment; filename="${exported.filename}"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+          'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         });
@@ -1554,8 +1649,10 @@ async function handleRequest(deps, req, res) {
           const effective = deps.store.effective(String(agent.id));
           const card = effective === null ? null : deps.store.getCard(effective.personaId);
           if (card !== null) {
-            const userText = deps.userText?.(String(agent.id));
+            const conversation = conversationContext(agent, deps.userText?.(String(agent.id)), deps.store.config().loreScanDepth);
+            const userText = conversation.recentText;
             item.userChars = typeof userText === 'string' ? userText.length : 0;
+            item.firstTurn = conversation.firstTurn;
             item.loreTotal = Array.isArray(card.lore) ? card.lore.length : 0;
             item.loreSelected = selectLore(card.lore, userText).length;
           }
@@ -1608,7 +1705,7 @@ export function apply(ctx) {
   const examplesSeen = new Set();
   /** @type {Map<string, () => void>} per-agent prompt-section disposers */
   const agentDisposers = new Map();
-  /** @type {Map<string, string>} last user message per agent, kept for keyword lore */
+  /** @type {Map<string, string>} user message waiting to enter the next turn, per agent */
   const lastUserText = new Map();
 
   /**
@@ -1623,16 +1720,18 @@ export function apply(ctx) {
     if (effective === null) return '';
     const card = store.getCard(effective.personaId);
     if (card === null) return '';
-    const examplesMode = card.options?.examples ?? 'once';
+    const config = store.config();
+    const examplesMode = normalizeOptions(card.options).examples;
     const key = `${sessionId}:${card.id}`;
     const firstSighting = !examplesSeen.has(key);
     if (examplesMode === 'once' && firstSighting) examplesSeen.add(key);
-    return renderPersona(card, {
+    const conversation = conversationContext(agent, lastUserText.get(sessionId), config.loreScanDepth);
+    return renderPersona(card, renderOptionsFor(card, config, {
       includeExamples: examplesMode === 'always' || (examplesMode === 'once' && firstSighting),
-      includeOpening: (card.options?.opening ?? 'context') !== 'off',
-      userText: lastUserText.get(sessionId),
-      maxChars: store.config().maxRenderedChars,
-    });
+      userText: conversation.recentText,
+      firstTurn: conversation.firstTurn,
+      greetingSeed: sessionId,
+    }));
   }
 
   /**
@@ -1659,6 +1758,8 @@ export function apply(ctx) {
         const sectionDispose = agent.ctx.systemPrompt.section({
           name: 'persona',
           order: PERSONA_SECTION_ORDER,
+          // Card text is data: never let the host expand `{{…}}` inside it.
+          interpolate: false,
           text: () => {
             try {
               return renderForAgent(agent);
@@ -1668,13 +1769,22 @@ export function apply(ctx) {
             }
           },
         });
-        // Remember the latest user message so keyword lore can be selected when
-        // the prompt is assembled for this step. The listener never owns the
-        // decision: it only records text and passes `next()` through.
+        // The prompt is assembled before the new user message is written to
+        // the session, so keyword lore needs that message from the inbox. The
+        // listener only records text.
+        const inboxDispose = agent.ctx.on('agent/inbox/inserted', (payload) => {
+          try {
+            const text = userTextOf([payload?.message]);
+            if (text.length > 0) lastUserText.set(agent.id, text);
+          } catch {
+            /* prompt bookkeeping must never disturb the inbox */
+          }
+        });
+        // Once a step starts, its messages are part of the session history,
+        // which conversationContext() reads directly. It never owns the decision.
         const preStepDispose = agent.ctx.on('agent/pre-step', async (payload, next) => {
           try {
-            const text = userTextOf(payload?.messages);
-            if (text.length > 0) lastUserText.set(agent.id, text);
+            if (userTextOf(payload?.messages).length > 0) lastUserText.delete(agent.id);
           } catch {
             /* prompt bookkeeping must never block a step */
           }
@@ -1682,6 +1792,7 @@ export function apply(ctx) {
         });
         return () => {
           try { sectionDispose(); } catch { /* already disposed */ }
+          try { inboxDispose(); } catch { /* already disposed */ }
           try { preStepDispose(); } catch { /* already disposed */ }
         };
       }, 'dsh-persona: persona prompt section');
@@ -1908,7 +2019,7 @@ export function apply(ctx) {
           inferred: {
             type: 'array',
             items: { type: 'string' },
-            description: 'With mode=augment, which section keys you filled yourself (identity/personality/style/examples/boundaries/opening).',
+            description: 'With mode=augment, which section keys you filled yourself (identity/personality/style/scenario/examples/boundaries/opening/reminder).',
           },
           sections: {
             type: 'object',
@@ -1917,9 +2028,11 @@ export function apply(ctx) {
               identity: { type: 'string', description: '身份与背景' },
               personality: { type: 'string', description: '性格与行为准则' },
               style: { type: 'string', description: '语言风格' },
+              scenario: { type: 'string', description: '场景（当前所处的情境与时间地点）' },
               examples: { type: 'string', description: '示例对话' },
               boundaries: { type: 'string', description: '禁忌与边界' },
-              opening: { type: 'string', description: '开场白' },
+              opening: { type: 'string', description: '开场白；多个开场白之间用单独一行「### 开场 2」这样的小标题分隔' },
+              reminder: { type: 'string', description: '每轮提醒：每轮都要遵守的简短要点（防止出戏）' },
             },
             additionalProperties: false,
           },

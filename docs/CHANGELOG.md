@@ -4,6 +4,57 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] — 2026-12-05
+
+Roleplay release: SillyTavern cards now come across intact, the user has a
+persona of their own, and the character opens the conversation.
+
+### Added
+- **User persona** (设置 → 你的人设): a name and a short profile. `{{user}}` /
+  `<USER>` in cards become that name, `{{char}}` / `<BOT>` the character's name
+  (previously both were replaced by the literal words 用户 / 角色), and the
+  profile is given to the character as 「对话对象」.
+- **Scenario** (场景) and **per-turn reminder** (每轮提醒) sections. The reminder is
+  rendered last in the persona block; it maps to SillyTavern
+  `post_history_instructions`.
+- **Multiple greetings**: alternate greetings are `### 开场 N` sub-headings in the
+  opening section. Pick one per card, or a stable random pick per conversation.
+- **The character speaks first**: with 开场白用法 = 「新对话第一句由角色说出」
+  (the new default), the first turn of a conversation tells the model to reply
+  with the chosen greeting. Later turns drop it.
+- **SillyTavern PNG export** (V2 `chara` + V3 `ccv3` chunks; the card's own image
+  when it has one) and the JSON export in the UI, from the card tile's 导出 menu.
+- **Lore scan depth** (设置 → 设定条目扫描范围, default 3): keyword entries match
+  the last N turns, including the character's own replies.
+- End-to-end test (`scripts/e2e`): the real Host half behind a local server and
+  the real Client half rendered in jsdom. CI runs it with the smoke tests.
+
+### Changed
+- **SillyTavern cards import field by field** instead of being rewritten by the
+  model: greetings, `alternate_greetings`, `mes_example`, `scenario`,
+  `post_history_instructions` and the lorebook (`constant`, `enabled`,
+  `insertion_order`, `secondary_keys`) are kept. Other formats still go through
+  the model, which now also fills scenario / examples / reminder.
+  Because they skip the model, imported SillyTavern cards are no longer
+  web-enriched automatically; use 「联网补全」 in the editor when a card is thin.
+- **Example dialogue is injected every turn** by default. The old default
+  (`once`) only sent it on the first prompt assembly, so the style drifted from
+  turn two. Cards saved by earlier versions are read with the new defaults
+  (examples every turn, character speaks first); choices made in 2.x are kept.
+- **Over-budget cards drop whole optional parts first** (examples, then keyword
+  lore, then the greeting) before any text is cut.
+- The persona prompt section is registered with `interpolate: false`, so card text
+  can never be read as host prompt variables.
+- Card files are written as format `version: 2`.
+
+### Fixed
+- **Keyword lore lagged one turn**: the prompt is assembled before the step's
+  messages reach `agent/pre-step`, so entries matched the *previous* user
+  message. The pending message is now taken from `agent/inbox/inserted`.
+- **History order**: two saves in the same millisecond could be ordered
+  randomly, so 「恢复」 might restore the wrong version and pruning might drop the
+  newest one. Version stamps are now strictly increasing.
+
 ## [1.7.0] — 2026-11-07
 
 Closed-loop and usability pass after a full review.
@@ -102,4 +153,5 @@ Closed-loop and usability pass after a full review.
 - Initial plugin: user-level card store, prompt section, read-only agent tools,
   persona panel and settings page.
 
+[2.0.0]: https://github.com/Nico233333/dsh-persona/compare/v1.7.0...v2.0.0
 [1.7.0]: https://github.com/Nico233333/dsh-persona/compare/v1.6.0...v1.7.0

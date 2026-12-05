@@ -313,11 +313,16 @@ window.__ModuleLoader__.load({
       return h('span', { style: { font, fontSize: 12, color } }, state.toast.message);
     }
 
-    /** Trigger a same-origin card download through the Host export route. */
-    function downloadCard(card) {
+    /**
+     * Trigger a same-origin card download through the Host export route.
+     * @param {{ id: string, name?: string }} card
+     * @param {'markdown'|'json'|'png'} [format] Markdown card, SillyTavern V2 JSON, or SillyTavern PNG.
+     */
+    function downloadCard(card, format = 'markdown') {
+      const ext = format === 'json' ? 'json' : format === 'png' ? 'png' : 'md';
       const link = document.createElement('a');
-      link.href = `${API}/export?id=${encodeURIComponent(card.id)}`;
-      link.download = `${String(card.name ?? card.id).replace(/[\\/:*?"<>|]/g, '_')}.md`;
+      link.href = `${API}/export?id=${encodeURIComponent(card.id)}&format=${format}`;
+      link.download = `${String(card.name ?? card.id).replace(/[\\/:*?"<>|]/g, '_')}.${ext}`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -703,7 +708,7 @@ window.__ModuleLoader__.load({
             },
           }),
           h('span', { style: { font, fontSize: 11, color: COLORS.faint } },
-            '按内容识别：文本、Markdown、JSON、酒馆卡 PNG、Word、ODT、EPUB、PDF、HTML、RTF、ZIP 包都可以；导入后会先过一遍 AI 整理，再挂载。')),
+            '按内容识别：文本、Markdown、JSON、酒馆卡 PNG、Word、ODT、EPUB、PDF、HTML、RTF、ZIP 包都可以；酒馆角色卡按字段原样导入（开场白、示例对话、设定书都保留），其它格式先由 AI 整理成卡，再挂载。')),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
           cards.length > 0
             ? h('span', { style: { font, fontSize: 12, color: COLORS.faint, display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
@@ -997,10 +1002,13 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const CONFIG_DEFAULTS = { maxRenderedChars: 12000, inheritToSubagents: false, audit: true, enrichFromWeb: true };
+      const CONFIG_DEFAULTS = {
+        maxRenderedChars: 12000, inheritToSubagents: false, audit: true, enrichFromWeb: true,
+        userName: '', userPersona: '', loreScanDepth: 3,
+      };
       const configValue = configDraft ?? data?.config ?? CONFIG_DEFAULTS;
       const savedConfig = data?.config ?? CONFIG_DEFAULTS;
-      const configDirty = ['maxRenderedChars', 'inheritToSubagents', 'audit', 'enrichFromWeb']
+      const configDirty = ['maxRenderedChars', 'inheritToSubagents', 'audit', 'enrichFromWeb', 'userName', 'userPersona', 'loreScanDepth']
         .some((key) => String(configValue[key]) !== String(savedConfig[key]));
 
       const saveConfig = () => {
@@ -1010,6 +1018,9 @@ window.__ModuleLoader__.load({
             inheritToSubagents: configValue.inheritToSubagents === true,
             audit: configValue.audit !== false,
             enrichFromWeb: configValue.enrichFromWeb !== false,
+            userName: String(configValue.userName ?? ''),
+            userPersona: String(configValue.userPersona ?? ''),
+            loreScanDepth: Number.isFinite(Number(configValue.loreScanDepth)) ? Number(configValue.loreScanDepth) : 3,
           },
         }).then((result) => {
           if (result !== null) {
@@ -1211,7 +1222,7 @@ window.__ModuleLoader__.load({
                           if (result !== null) toast(`已挂载：${result.login?.name ?? item.name}`);
                         });
                       },
-                      onExport: (item) => downloadCard(item),
+                      onExport: (item, format) => downloadCard(item, format),
                       onDelete: (item) => removeCard(item),
                     })))))
             : null,
@@ -1237,9 +1248,43 @@ window.__ModuleLoader__.load({
           tab === 'settings'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 680 } },
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '你的人设'),
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  '角色眼里的你。卡片里的 {{user}} 会换成这个名字，简介会作为「对话对象」告诉角色；留空则称呼为「用户」。'),
+                h('input', {
+                  value: configValue.userName ?? '',
+                  maxLength: 40,
+                  placeholder: '你的名字（如：旅人）',
+                  onChange: (event) => setConfigDraft({ ...configValue, userName: event.target.value }),
+                  style: { ...inputStyle(), maxWidth: 260 },
+                }),
+                h('textarea', {
+                  value: configValue.userPersona ?? '',
+                  rows: 3,
+                  maxLength: 2000,
+                  placeholder: '可选：你的身份、外貌、与角色的关系……',
+                  onChange: (event) => setConfigDraft({ ...configValue, userPersona: event.target.value }),
+                  style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
+                })),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '设定条目扫描范围'),
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  '关键词条目在最近几轮对话（含角色自己的回复）里命中就会注入。0 表示只看你刚发的这一条。'),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                  h('input', {
+                    type: 'number',
+                    min: 0,
+                    max: 10,
+                    step: 1,
+                    value: configValue.loreScanDepth ?? 3,
+                    onChange: (event) => setConfigDraft({ ...configValue, loreScanDepth: Number(event.target.value) }),
+                    style: { ...inputStyle(), width: 90 },
+                  }),
+                  h('span', { style: { font, fontSize: 12, color: COLORS.faint } }, '轮'))),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '注入预算'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
-                  '人格文本超过预算时按优先级截断（先砍开场白与设定条目，尽量保留身份与禁忌）。范围 2000–60000 字符。'),
+                  '人格文本超过预算时，依次整段省略示例对话、关键词设定、开场白，仍超出才截断；身份、常驻设定与每轮提醒尽量保留。范围 2000–60000 字符。'),
                 h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                   h('input', {
                     type: 'number',
@@ -1400,13 +1445,23 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
 
     const SECTION_FIELDS = [
-      ['identity', '身份与背景'],
-      ['personality', '性格与行为准则'],
-      ['style', '语言风格'],
-      ['examples', '示例对话'],
-      ['boundaries', '禁忌与边界'],
-      ['opening', '开场白'],
+      ['identity', '身份与背景', 8, '角色是谁：身份、外貌、经历、与 {{user}} 的关系。'],
+      ['personality', '性格与行为准则', 8, '性格、价值观、做事方式。'],
+      ['style', '语言风格', 4, '口癖、称呼、句式、语气。'],
+      ['scenario', '场景', 3, '可选：对话发生的时间、地点与当前处境。'],
+      ['examples', '示例对话', 5, '可选：几段 {{user}}: … / {{char}}: … 的示范，用来定住说话方式。'],
+      ['boundaries', '禁忌与边界', 4, '不会做、不会说的事。'],
+      ['opening', '开场白', 5, '新对话的第一句。多个开场白用单独一行「### 开场 2」分隔。'],
+      ['reminder', '每轮提醒', 2, '可选：每轮都要遵守的一两条要点（放在人格段最后，防止出戏）。'],
     ];
+
+    /** Mirror of lib/cards.js splitGreetings for the editor. */
+    function splitGreetings(opening) {
+      const text = String(opening ?? '').trim();
+      if (text.length === 0) return [];
+      const parts = text.split(/^###[ \t]*(?:开场白?|greeting)[^\n]*$/im).map((part) => part.trim()).filter((part) => part.length > 0);
+      return parts.length > 0 ? parts : [text];
+    }
 
     function inputStyle() {
       return {
@@ -1436,7 +1491,7 @@ window.__ModuleLoader__.load({
         tags: '',
         sections: {},
         lore: [],
-        options: { examples: 'once', opening: 'context' },
+        options: { examples: 'always', opening: 'first', greeting: 0 },
       };
     }
 
@@ -1568,7 +1623,11 @@ window.__ModuleLoader__.load({
                 mode: entry.mode ?? 'keyword',
                 content: entry.content ?? '',
               })),
-              options: { examples: card.options?.examples ?? 'once', opening: card.options?.opening ?? 'context' },
+              options: {
+                examples: card.options?.examples ?? 'always',
+                opening: card.options?.opening ?? 'first',
+                greeting: Number.isInteger(card.options?.greeting) ? card.options.greeting : 0,
+              },
               sources: Array.isArray(card.sources) ? card.sources : [],
               source: card.source ?? {},
             };
@@ -1612,6 +1671,7 @@ window.__ModuleLoader__.load({
       }
 
       const patchDraft = (next) => setDraft({ ...draft, ...next });
+      const greetings = splitGreetings(draft.sections.opening);
       const patchSection = (key, value) => setDraft({ ...draft, sections: { ...draft.sections, [key]: value } });
       const patchLore = (index, next) => setDraft({
         ...draft,
@@ -1776,9 +1836,10 @@ window.__ModuleLoader__.load({
               onChange: (event) => patchDraft({ tags: event.target.value }),
               style: inputStyle(),
             })),
-            ...SECTION_FIELDS.map(([key, title]) => field(title, h('textarea', {
+            ...SECTION_FIELDS.map(([key, title, rows, hint]) => field(title, h('textarea', {
               value: draft.sections[key] ?? '',
-              rows: key === 'identity' ? 8 : key === 'personality' ? 8 : 4,
+              rows,
+              placeholder: hint,
               onChange: (event) => patchSection(key, event.target.value),
               style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
             }))),
@@ -1790,7 +1851,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', style: buttonStyle('ghost'), onClick: addLore }, '＋ 添加条目')),
               draft.lore.length === 0
                 ? h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                  '设定条目是可选的：常驻条目每轮注入，关键词条目只有当前用户消息命中关键词时才注入。')
+                  '设定条目是可选的：常驻条目每轮注入，关键词条目在最近几轮对话里命中关键词时才注入（范围在设置里调）。')
                 : draft.lore.map((entry, index) => h('div', {
                   key: index,
                   style: {
@@ -1846,34 +1907,46 @@ window.__ModuleLoader__.load({
               : null,
 
             h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap' } },
-              field('示例对话注入', h('select', {
+              field('示例对话', h('select', {
                 value: draft.options.examples,
                 onChange: (event) => patchDraft({ options: { ...draft.options, examples: event.target.value } }),
                 style: inputStyle(),
               },
-              h('option', { value: 'once' }, '每个会话一次'),
-              h('option', { value: 'always' }, '每轮都带'),
+              h('option', { value: 'always' }, '每轮都带（推荐）'),
+              h('option', { value: 'once' }, '只在会话第一轮带'),
               h('option', { value: 'off' }, '不带'))),
-              field('开场白', h('select', {
+              field('开场白用法', h('select', {
                 value: draft.options.opening,
                 onChange: (event) => patchDraft({ options: { ...draft.options, opening: event.target.value } }),
                 style: inputStyle(),
               },
-              h('option', { value: 'context' }, '作为语气参考'),
+              h('option', { value: 'first' }, '新对话第一句由角色说出'),
+              h('option', { value: 'context' }, '只作语气参考'),
               h('option', { value: 'off' }, '不带'))),
+              greetings.length > 1
+                ? field('用哪个开场白', h('select', {
+                  value: String(draft.options.greeting ?? 0),
+                  onChange: (event) => patchDraft({ options: { ...draft.options, greeting: Number(event.target.value) } }),
+                  style: inputStyle(),
+                },
+                ...greetings.map((text, index) => h('option', { key: index, value: String(index) },
+                  `${index + 1}. ${text.replace(/\s+/g, ' ').slice(0, 18)}${text.length > 18 ? '…' : ''}`)),
+                h('option', { value: '-1' }, '每个对话随机')))
+                : null,
               h('div', { style: { display: 'flex', alignItems: 'flex-end' } },
                 h('button', {
                   type: 'button',
                   style: buttonStyle('ghost'),
                   onClick: async () => {
-                    const text = String(draft.sections.opening ?? '').trim();
+                    const choice = Number(draft.options.greeting ?? 0);
+                    const text = greetings[choice >= 0 ? Math.min(choice, greetings.length - 1) : 0] ?? '';
                     if (text.length === 0) {
                       setError('这张卡还没有开场白');
                       return;
                     }
                     try {
                       await navigator.clipboard.writeText(text);
-                      toast('开场白已复制，粘贴到对话里就能用');
+                      toast('开场白已复制');
                     } catch {
                       setError('复制失败：浏览器不允许写剪贴板');
                     }
@@ -1953,12 +2026,21 @@ window.__ModuleLoader__.load({
           style: buttonStyle('ghost'),
           onClick: () => onEdit(card.id),
         }, '编辑'),
-        h('button', {
-          type: 'button',
+        h('select', {
           disabled: busy,
-          style: buttonStyle('ghost'),
-          onClick: () => onExport(card),
-        }, '导出'),
+          value: '',
+          title: '导出这张卡',
+          onChange: (event) => {
+            const format = event.target.value;
+            event.target.value = '';
+            if (format.length > 0) onExport(card, format);
+          },
+          style: { ...buttonStyle('ghost'), width: 'auto', cursor: 'pointer' },
+        },
+        h('option', { value: '' }, '导出…'),
+        h('option', { value: 'png' }, '酒馆角色卡 PNG'),
+        h('option', { value: 'json' }, '酒馆 JSON（V2）'),
+        h('option', { value: 'markdown' }, 'Markdown 卡')),
         h('button', {
           type: 'button',
           disabled: busy,

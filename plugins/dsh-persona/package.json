@@ -1,7 +1,7 @@
 {
   "name": "dsh-persona",
-  "version": "1.7.0",
-  "description": "Global persona system for DeepSeek Harness: one persona mounted across every session, a dedicated login page, an editable card library, and any-format import.",
+  "version": "2.0.0",
+  "description": "Global persona and roleplay plugin for DeepSeek Harness: mount one character across every session, with SillyTavern-compatible cards (greetings, example dialogue, lorebook), a user persona, live prompt preview and any-format import.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -9,9 +9,13 @@
     "persona",
     "character-card",
     "sillytavern",
+    "roleplay",
     "system-prompt"
   ],
   "type": "module",
+  "scripts": {
+    "test": "node test-smoke.mjs"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",

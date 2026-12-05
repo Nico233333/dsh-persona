@@ -49,12 +49,28 @@ plugins/dsh-persona/
 UI 挂载/登录 ──> state.json ──> section.text() ──> <persona> 段 ──> 下一次请求
 ```
 
-- 段名固定为 `persona`，`order` 位于部署级人格前缀之后、策略段之前；
+- 段名固定为 `persona`，`order` 位于部署级人格前缀之后、策略段之前，`interpolate: false`；
 - `text` 是函数，每次装配都重新求值，所以挂载/编辑**不需要重启会话**；
-- 渲染顺序固定：四分节（身份/性格/风格/禁忌）→ lore → 示例对话 → 开场白；
-- lore 的选择依据**当前用户消息**：`always` 恒注入，`keyword` 命中才注入，`off` 跳过；
-- 卡片文本经过转义与 `{{user}}` 之类的占位符中和，不能闭合 `<persona>` 段；
-- 超过 `maxRenderedChars` 时按优先级裁剪，并在结尾标注“已截断”。
+- 渲染顺序固定：身份 → 性格 → 风格 → 场景 → 禁忌 → 对话对象（你的人设）→ lore（常驻在前）
+  → 示例对话 → 开场白 → 每轮提醒（最后，离对话最近）；
+- `{{user}}` / `<USER>` 换成 `config.userName`（空则「用户」），`{{char}}` / `<BOT>` 换成卡名，
+  其它 `{{…}}` 变成 `〔…〕`；卡片文本不能闭合 `<persona>` 段；
+- 超过 `maxRenderedChars` 时依次整段省略示例对话 → 关键词 lore → 开场白，仍超出才截断。
+
+### 每轮上下文
+
+DSH 在一步开始时**先装配系统提示，再**跑 `agent/pre-step`，新用户消息此时还没写进会话。
+所以 `renderForAgent()` 用 `conversationContext()` 拼出这一轮的上下文：
+
+- **待处理消息**：`agent/inbox/inserted` 记下刚进收件箱的用户消息（`pre-step` 之后清掉，
+  因为那时它已在会话里）；
+- **历史**：从 `agent.session.ownEvents()` 倒读最近 `loreScanDepth` 轮的 `user/message` 与
+  `assistant/message` 文本；
+- **是否第一轮**：会话里还没有任何有内容的 `assistant/message`（且不是 fork 来的会话）。
+  读不到会话时按「不是第一轮」处理，避免重复开场。
+
+lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一轮、且卡片的开场白用法为 `first`
+时注入。`examples: once` 仍按「每个会话第一次装配」处理。
 
 只有主会话注册该段。`inheritToSubagents` 打开时，subagent / teammate / workflow
 子会话也会挂载；关闭时 `syncAgents()` 会把已经挂上的段摘掉。
@@ -64,7 +80,7 @@ UI 挂载/登录 ──> state.json ──> section.text() ──> <persona> 段
 ```
 ~/.dsh-persona/
 ├── state.json        { activePersonaId, updatedAt }        ← 唯一“已挂载”
-├── config.json       { maxRenderedChars, inheritToSubagents, enrichFromWeb, audit }
+├── config.json       { userName, userPersona, loreScanDepth, maxRenderedChars, inheritToSubagents, enrichFromWeb, audit }
 ├── stats.json        使用次数
 ├── audit.jsonl       审计日志（JSON Lines，best-effort）
 ├── personas/         正式卡 <id>.md
@@ -76,8 +92,10 @@ UI 挂载/登录 ──> state.json ──> section.text() ──> <persona> 段
 └── splits/           插画拆分计划 <id>.json
 ```
 
-卡片是单个 Markdown 文件，YAML frontmatter 存元数据，正文按 `## 分节` 组织，
-`## 设定条目` 下用 `### 标题` + `- keys` / `- mode` 定义 lore。
+卡片是单个 Markdown 文件，YAML frontmatter 存元数据（`version: 2`，`options.examples` /
+`options.opening` / `options.greeting`），正文按 `## 分节` 组织，`## 设定条目` 下用
+`### 标题` + `- keys` / `- mode` 定义 lore。`## 开场白` 里用 `### 开场 N` 分隔多个开场白。
+`version` 低于 2 的旧卡读入时把旧默认值（`once` / `context`）当作新默认值（`always` / `first`）。
 
 ## 安全模型
 
@@ -100,6 +118,7 @@ UI 挂载/登录 ──> state.json ──> section.text() ──> <persona> 段
 [Client] POST /api/dsh/persona/preview ──> 用未保存草稿渲染（不落盘）
 [Client] GET  /api/dsh/persona/history?id= ──> 版本列表
 [Client] GET  /api/dsh/persona/search?q= ──> 全文检索命中的卡 id
+[Client] GET  /api/dsh/persona/export?id=&format=png|json|markdown ──> 下载单卡
 ```
 
 ## 插件市场索引

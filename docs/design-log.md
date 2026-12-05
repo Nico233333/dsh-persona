@@ -1048,3 +1048,14 @@ unknown prompt variable "{{user}}" in section "persona"; registered variables: p
 - 编辑卡保存两次 → 「历史」出现 2 个版本，恢复旧版可再恢复；
 - 搜索「初星」能命中正文里有但标题没有的卡；
 - 恢复备份选「跳过」不会产生重复卡。
+
+## 附录 R. v2.0.0 角色扮演（2026-12-05）
+
+目标：从「全局人格」走到「能用的 RP 插件」。改动以 CHANGELOG 为准，这里只记设计取舍。
+
+- **酒馆卡不再过模型**：单角色卡本来就是结构化数据，过模型会把开场白压到几百字、丢示例对话。改为字段映射；群像卡仍由模型拆分，非卡片格式仍由模型整理。
+- **开场白怎么「先说」**：DSH 没有给插件往会话里插助手消息的接口（查过 0.2.3 的 API 目录），所以改为在第一轮的人格段里要求模型以开场白作为第一条回复。第一轮的判断读 `session.ownEvents()` 里是否已有有内容的 `assistant/message`。
+- **lore 慢一轮**：`agent-loop` 在 `preStep()` 里先 `systemPrompt.assemble()` 再跑 `agent/pre-step` 瀑布，原实现在 pre-step 里记录用户消息，等于总拿上一条消息匹配。改用 `agent/inbox/inserted` 记录待处理消息，并直接读会话历史扫描最近 N 轮。
+- **旧卡默认值**：1.x 的 `serializeCard` 总会写 `examples: once` / `opening: context`，用户并没有选过。按 `version < 2` 识别旧卡，读入时视为新默认值；不在启动时改写文件（避免启动期写盘带来的风险）。
+- **预算裁剪**：先整段省略可选部分，避免把每轮提醒、禁忌截在半句。
+- **验证**：新增 `scripts/e2e`，用假 Cordis 上下文跑真实 `apply()`、本地 HTTP 服务真实路由、jsdom 渲染真实 `client.js`。在 `main` 上跑同一套 e2e，「当轮关键词命中」失败，确认了 lore 慢一轮的问题。

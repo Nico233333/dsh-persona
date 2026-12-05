@@ -18,11 +18,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { parseCard, serializeCard, slugify } from './cards.js';
-import { extractPngCardText, isPng } from './png.js';
+import { CARD_FORMAT_VERSION, joinGreetings, normalizeOptions, parseCard, serializeCard, slugify, splitGreetings } from './cards.js';
+import { embedPngText, extractPngCardText, isPng, placeholderPng } from './png.js';
 
 const MAX_RAW_BYTES = 200 * 1024;
-const DEFAULT_EXAMPLES = ['once', 'always', 'off'];
 const LORE_MODES = ['keyword', 'always', 'off'];
 
 /** @param {unknown} value @param {number} fallback */
@@ -126,36 +125,110 @@ function mapSillyTavernCard(input) {
   const markers = ['description', 'personality', 'first_mes', 'mes_example', 'scenario', 'character_book', 'spec', 'creator_notes'];
   const cardShaped = markers.some((key) => key in data) || markers.some((key) => key in input);
   if (!cardShaped) return null;
+  const text = (value) => clampString(value).trim();
   const sections = {};
-  const identity = [];
-  if (clampString(data.description).trim().length > 0) identity.push(data.description.trim());
-  if (clampString(data.scenario).trim().length > 0) identity.push(`【场景】\n${data.scenario.trim()}`);
-  if (identity.length > 0) sections.identity = identity.join('\n\n');
-  if (clampString(data.personality).trim().length > 0) sections.personality = data.personality.trim();
-  if (clampString(data.mes_example).trim().length > 0) sections.examples = data.mes_example.trim();
-  if (clampString(data.first_mes).trim().length > 0) sections.opening = data.first_mes.trim();
-  if (clampString(data.system_prompt).trim().length > 0) sections.boundaries = data.system_prompt.trim();
+  if (text(data.description).length > 0) sections.identity = text(data.description);
+  if (text(data.personality).length > 0) sections.personality = text(data.personality);
+  if (text(data.scenario).length > 0) sections.scenario = text(data.scenario);
+  if (text(data.mes_example).length > 0) sections.examples = text(data.mes_example);
+  if (text(data.system_prompt).length > 0) sections.boundaries = text(data.system_prompt);
+  // Our own exports keep style and boundaries apart in an extension block.
+  const own = data.extensions?.dsh_persona;
+  if (own !== null && typeof own === 'object') {
+    if (text(own.style).length > 0) sections.style = text(own.style);
+    if (typeof own.boundaries === 'string') {
+      if (text(own.boundaries).length > 0) sections.boundaries = text(own.boundaries);
+      else delete sections.boundaries;
+    }
+  }
+  if (text(data.post_history_instructions).length > 0) sections.reminder = text(data.post_history_instructions);
+  const greetings = [text(data.first_mes), ...(Array.isArray(data.alternate_greetings) ? data.alternate_greetings.map(text) : [])]
+    .filter((item) => item.length > 0)
+    .slice(0, 32);
+  if (greetings.length > 0) sections.opening = joinGreetings(greetings);
   const lore = [];
   const book = data.character_book ?? input?.character_book;
-  const entries = Array.isArray(book?.entries) ? book.entries : [];
-  for (const entry of entries) {
-    const content = clampString(entry?.content).trim();
+  const entries = (Array.isArray(book?.entries) ? book.entries : [])
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const left = Number.isFinite(a.entry?.insertion_order) ? a.entry.insertion_order : a.index;
+      const right = Number.isFinite(b.entry?.insertion_order) ? b.entry.insertion_order : b.index;
+      return left - right || a.index - b.index;
+    });
+  for (const { entry } of entries) {
+    const content = text(entry?.content);
     if (content.length === 0) continue;
-    const keys = toStringArray(entry.keys);
+    const keys = [...toStringArray(entry.keys), ...toStringArray(entry.secondary_keys)]
+      .map((key) => key.trim())
+      .filter((key, index, all) => key.length > 0 && all.indexOf(key) === index)
+      .slice(0, 32);
+    let mode = keys.length > 0 ? 'keyword' : 'always';
+    if (entry.constant === true) mode = 'always';
+    if (entry.enabled === false || entry.disable === true) mode = 'off';
     lore.push({
-      title: clampString(entry.name).trim() || clampString(entry.comment).trim() || keys[0] || '设定',
+      title: (text(entry.name) || text(entry.comment) || keys[0] || '设定').slice(0, 80),
       keys,
-      mode: entry.enabled === false ? 'off' : keys.length > 0 ? 'keyword' : 'always',
+      mode,
       content,
     });
   }
   return {
     name: name.slice(0, 80),
-    description: clampString(data.creator_notes).trim().slice(0, 200),
+    description: text(data.creator_notes).slice(0, 200),
     tags: toStringArray(data.tags).slice(0, 12),
     sections,
     lore,
-    options: { examples: 'once', opening: 'context' },
+    options: normalizeOptions({}),
+  };
+}
+
+/**
+ * Build a SillyTavern `chara_card_v2` object from one normalized card.
+ * @param {Record<string, any>} card
+ * @returns {Record<string, any>}
+ */
+export function toCharacterCardV2(card) {
+  const sections = card.sections ?? {};
+  const greetings = splitGreetings(sections.opening);
+  return {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: card.name,
+      description: sections.identity ?? '',
+      personality: sections.personality ?? '',
+      scenario: sections.scenario ?? '',
+      first_mes: greetings[0] ?? '',
+      alternate_greetings: greetings.slice(1),
+      mes_example: sections.examples ?? '',
+      creator_notes: card.description ?? '',
+      system_prompt: [sections.style ? `【语言风格】\n${sections.style}` : '', sections.boundaries ?? '']
+        .filter((part) => part.length > 0)
+        .join('\n\n'),
+      post_history_instructions: sections.reminder ?? '',
+      tags: card.tags ?? [],
+      creator: 'dsh-persona',
+      character_version: '1.0',
+      extensions: { dsh_persona: { id: card.id, style: sections.style ?? '', boundaries: sections.boundaries ?? '' } },
+      character_book: {
+        name: `${card.name} 的设定`,
+        extensions: {},
+        entries: (card.lore ?? []).map((entry, index) => ({
+          id: index,
+          name: entry.title,
+          comment: entry.title,
+          keys: entry.keys ?? [],
+          secondary_keys: [],
+          content: entry.content,
+          enabled: entry.mode !== 'off',
+          constant: entry.mode === 'always',
+          selective: false,
+          insertion_order: index,
+          case_sensitive: false,
+          extensions: {},
+        })),
+      },
+    },
   };
 }
 
@@ -196,23 +269,28 @@ export class PersonaStore {
 
   /**
    * Read the plugin preferences, clamping anything hand-edited out of range.
-   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean, enrichFromWeb: boolean }}
+   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean, enrichFromWeb: boolean,
+   *   userName: string, userPersona: string, loreScanDepth: number }}
    */
   config() {
     const raw = this.readJson(join(this.root, 'config.json'), {});
     const configured = Number.isFinite(raw.maxRenderedChars) ? Number(raw.maxRenderedChars) : 12000;
+    const depth = Number.isFinite(raw.loreScanDepth) ? Math.round(raw.loreScanDepth) : 3;
     return {
       maxRenderedChars: Math.min(60000, Math.max(2000, Math.round(configured))),
       inheritToSubagents: raw.inheritToSubagents === true,
       audit: raw.audit !== false,
       enrichFromWeb: raw.enrichFromWeb !== false,
+      userName: clampString(raw.userName).trim().slice(0, 40),
+      userPersona: clampString(raw.userPersona).trim().slice(0, 2000),
+      loreScanDepth: Math.min(10, Math.max(0, depth)),
     };
   }
 
   /**
-   * Persist plugin preferences.
-   * @param {{ maxRenderedChars?: number, inheritToSubagents?: boolean, audit?: boolean, enrichFromWeb?: boolean }} patch
-   * @returns {{ maxRenderedChars: number, inheritToSubagents: boolean, audit: boolean, enrichFromWeb: boolean }}
+   * Persist plugin preferences. Fields left out keep their current value.
+   * @param {Partial<ReturnType<PersonaStore['config']>>} patch
+   * @returns {ReturnType<PersonaStore['config']>}
    */
   saveConfig(patch) {
     const current = this.config();
@@ -223,9 +301,14 @@ export class PersonaStore {
       inheritToSubagents: typeof patch?.inheritToSubagents === 'boolean' ? patch.inheritToSubagents : current.inheritToSubagents,
       audit: typeof patch?.audit === 'boolean' ? patch.audit : current.audit,
       enrichFromWeb: typeof patch?.enrichFromWeb === 'boolean' ? patch.enrichFromWeb : current.enrichFromWeb,
+      userName: typeof patch?.userName === 'string' ? patch.userName.trim().slice(0, 40) : current.userName,
+      userPersona: typeof patch?.userPersona === 'string' ? patch.userPersona.trim().slice(0, 2000) : current.userPersona,
+      loreScanDepth: Number.isFinite(patch?.loreScanDepth)
+        ? Math.min(10, Math.max(0, Math.round(patch.loreScanDepth)))
+        : current.loreScanDepth,
     };
     this.writeJson(join(this.root, 'config.json'), next);
-    this.appendAudit({ type: 'config-save', config: next });
+    this.appendAudit({ type: 'config-save', config: { ...next, userPersona: next.userPersona.length > 0 ? `(${next.userPersona.length} 字)` : '' } });
     return next;
   }
 
@@ -270,40 +353,40 @@ export class PersonaStore {
    * @returns {{ filename: string, text: string }}
    */
   exportSillyTavern(id) {
-    const card = this.getCard(id);
+    const card = this.getCard(id) ?? this.getDraft(id);
     if (card === null) throw new Error(`卡片不存在: ${id}`);
-    const sections = card.sections ?? {};
-    const payload = {
-      spec: 'chara_card_v2',
-      spec_version: '2.0',
-      data: {
-        name: card.name,
-        description: sections.identity ?? '',
-        personality: sections.personality ?? '',
-        scenario: '',
-        first_mes: sections.opening ?? '',
-        mes_example: sections.examples ?? '',
-        creator_notes: card.description ?? '',
-        system_prompt: sections.boundaries ?? '',
-        post_history_instructions: '',
-        tags: card.tags ?? [],
-        creator: 'dsh-persona',
-        character_version: '1.0',
-        character_book: {
-          name: `${card.name} 的设定`,
-          entries: (card.lore ?? []).map((entry, index) => ({
-            id: index,
-            name: entry.title,
-            keys: entry.keys ?? [],
-            content: entry.content,
-            enabled: entry.mode !== 'off',
-            insertion_order: index,
-            case_sensitive: false,
-          })),
-        },
-      },
-    };
+    const payload = toCharacterCardV2(card);
     return { filename: `${card.id}.json`, text: `${JSON.stringify(payload, null, 2)}\n` };
+  }
+
+  /**
+   * Export one card as a SillyTavern character-card PNG: the card's own image
+   * when it has one, otherwise a plain generated tile, with the V2 card JSON in
+   * a `chara` text chunk (and `ccv3` for V3-aware readers).
+   * @param {string} id card id.
+   * @returns {{ filename: string, data: Buffer }}
+   */
+  exportPng(id) {
+    const card = this.getCard(id) ?? this.getDraft(id);
+    if (card === null) throw new Error(`卡片不存在: ${id}`);
+    let base = null;
+    const avatar = clampString(card.avatar);
+    if (avatar.startsWith('img:')) {
+      try {
+        const image = this.readImage(avatar.slice(4));
+        if (image !== null && isPng(image.data)) base = image.data;
+      } catch {
+        base = null;
+      }
+    }
+    if (base === null) base = placeholderPng();
+    const v2 = toCharacterCardV2(card);
+    const v3 = { ...v2, spec: 'chara_card_v3', spec_version: '3.0' };
+    const data = embedPngText(base, {
+      chara: Buffer.from(JSON.stringify(v2), 'utf8').toString('base64'),
+      ccv3: Buffer.from(JSON.stringify(v3), 'utf8').toString('base64'),
+    });
+    return { filename: `${card.id}.png`, data };
   }
 
   /**
@@ -416,10 +499,7 @@ export class PersonaStore {
       avatar: clampString(meta.avatar),
       enabled: meta.enabled !== false,
       draft: meta.draft === true,
-      options: {
-        examples: DEFAULT_EXAMPLES.includes(options.examples) ? options.examples : 'once',
-        opening: options.opening === 'off' ? 'off' : 'context',
-      },
+      options: normalizeOptions(options, { legacy: !(Number(meta.version) >= CARD_FORMAT_VERSION) }),
       createdAt: clampString(meta.createdAt) || null,
       updatedAt: clampString(meta.updatedAt) || null,
       source: { type: clampString(source.type) || 'native', origin: clampString(source.origin), work: clampString(source.work) },
@@ -588,7 +668,7 @@ export class PersonaStore {
       avatar: clampString(payload.avatar),
       enabled: true,
       draft: true,
-      options: { examples: 'once', opening: 'context' },
+      options: normalizeOptions({}),
       createdAt: now,
       updatedAt: now,
       source: { type: clampString(source.kind) || 'text', origin: clampString(source.name), work: clampString(source.work) },
@@ -667,10 +747,7 @@ export class PersonaStore {
       avatar: clampString(payload?.avatar),
       enabled: true,
       draft: false,
-      options: {
-        examples: DEFAULT_EXAMPLES.includes(options.examples) ? options.examples : 'once',
-        opening: options.opening === 'off' ? 'off' : 'context',
-      },
+      options: normalizeOptions(options),
       createdAt: now,
       updatedAt: now,
       source: { type: clampString(source.type) || 'native', origin: clampString(source.origin), work: clampString(source.work) },
@@ -777,7 +854,7 @@ export class PersonaStore {
           tags: toStringArray(meta.tags),
           sections: parsed.sections,
           lore: parsed.lore,
-          options: { examples: options.examples, opening: options.opening },
+          options: normalizeOptions(options, { legacy: !(Number(meta.version) >= CARD_FORMAT_VERSION) }),
           source: { type: 'markdown', origin },
         });
         this.appendAudit({ type: 'card-import', cardId: card.id, format: 'markdown', filename: origin });
@@ -1037,7 +1114,12 @@ export class PersonaStore {
     try {
       const dir = join(this.historyDir, card.id);
       mkdirSync(dir, { recursive: true });
-      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      // Strictly increasing per store so two saves in the same millisecond
+      // still sort in save order (restore and pruning depend on it).
+      const existing = readdirSync(dir).filter((name) => name.endsWith('.md'))
+        .map((name) => Number.parseInt(name, 10)).filter(Number.isFinite);
+      const epoch = Math.max(Date.now(), ...existing.map((value) => value + 1));
+      const stamp = `${epoch}-${Math.random().toString(36).slice(2, 6)}`;
       writeFileSync(join(dir, `${stamp}.md`), serializeCard(card), 'utf8');
       const files = readdirSync(dir).filter((name) => name.endsWith('.md')).sort();
       for (const old of files.slice(0, Math.max(0, files.length - 10))) {
@@ -1112,12 +1194,9 @@ export class PersonaStore {
         ? card.lore
         : (Array.isArray(patch.lore) ? patch.lore.map(normalizeLoreEntry).filter((entry) => entry !== null) : []),
       sections,
-      options: {
-        examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
-        opening: patch.options === undefined
-          ? card.options.opening
-          : (patch.options.opening === 'off' ? 'off' : 'context'),
-      },
+      options: patch.options === undefined
+        ? card.options
+        : normalizeOptions(patch.options, { fallback: card.options }),
       updatedAt: new Date().toISOString(),
     };
     this.writeCard(this.draftsDir, next);
@@ -1143,12 +1222,9 @@ export class PersonaStore {
         ? card.lore
         : (Array.isArray(patch.lore) ? patch.lore.map(normalizeLoreEntry).filter((entry) => entry !== null) : []),
       sections,
-      options: {
-        examples: DEFAULT_EXAMPLES.includes(patch.options?.examples) ? patch.options.examples : card.options.examples,
-        opening: patch.options === undefined
-          ? card.options.opening
-          : (patch.options.opening === 'off' ? 'off' : 'context'),
-      },
+      options: patch.options === undefined
+        ? card.options
+        : normalizeOptions(patch.options, { fallback: card.options }),
       updatedAt: new Date().toISOString(),
     };
     this.archiveCard(card);
