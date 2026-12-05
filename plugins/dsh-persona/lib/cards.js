@@ -17,6 +17,8 @@ export const SECTION_TITLES = [
   ['boundaries', '禁忌与边界'],
   ['opening', '开场白'],
   ['reminder', '每轮提醒'],
+  ['situations', '情境'],
+  ['conditions', '条件表现'],
 ];
 
 /** Section keys in canonical order. */
@@ -417,7 +419,7 @@ export function pickGreeting(greetings, choice, seed) {
 export function renderPersona(card, options = {}) {
   const macros = { user: cleanName(options.userName) || '用户', char: cleanName(card.name) || '角色' };
   const parts = cardParts(card, options, macros, { level: 2, firstTurnText: '这是本对话的第一轮。请以下面这段开场白作为你的第一条回复，保持原意与语气，可以自然衔接用户的第一句话：' });
-  const core = [...parts.core, ...userPart(options, macros, 2)];
+  const core = [...parts.core, ...userPart(options, macros, 2), ...summaryPart(options, macros, 2), ...parts.story];
   const head = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
   return fitToBudget(head, [
     [core, parts.loreAlways, parts.loreKeyword, parts.examples, parts.opening, parts.reminder],
@@ -472,6 +474,7 @@ export function renderGroup(cards, options = {}) {
     '## 群聊规则',
     escapeText(rules.join('\n'), { user, char: names[0] }),
     '',
+    ...summaryPart(options, { user, char: names[0] }, 2),
   ];
   const per = members.map((card, index) => {
     const macros = { user, char: names[index] };
@@ -485,6 +488,7 @@ export function renderGroup(cards, options = {}) {
   const pick = (keys) => [...userBlock, ...per.flatMap((member) => [
     ...member.title,
     ...keys.flatMap((key) => member[key]),
+    ...member.story,
   ])];
   return fitToBudget(head, [
     [pick(['core', 'loreAlways', 'loreKeyword', 'examples', 'opening', 'reminder'])],
@@ -507,8 +511,52 @@ function shortName(name) {
 /** The user's own persona block. */
 function userPart(options, macros, level) {
   const userPersona = typeof options.userPersona === 'string' ? options.userPersona.trim() : '';
-  if (userPersona.length === 0 && macros.user === '用户') return [];
-  return [`${'#'.repeat(level)} 对话对象（用户扮演的角色）`, escapeText(`名字：${macros.user}${userPersona.length > 0 ? `\n${userPersona}` : ''}`, macros), ''];
+  const titles = Array.isArray(options.userTitles) ? options.userTitles.filter((title) => typeof title === 'string' && title.trim().length > 0) : [];
+  if (userPersona.length === 0 && titles.length === 0 && macros.user === '用户') return [];
+  const lines = [`名字：${macros.user}`];
+  if (userPersona.length > 0) lines.push(userPersona);
+  if (titles.length > 0) lines.push(`在剧情中获得的身份/头衔：${titles.join('、')}`);
+  return [`${'#'.repeat(level)} 对话对象（用户扮演的角色）`, escapeText(lines.join('\n'), macros), ''];
+}
+
+/** The running plot summary (前情提要), shared by every member. */
+function summaryPart(options, macros, level) {
+  const summary = typeof options.story?.summary === 'string' ? options.story.summary.trim() : '';
+  if (summary.length === 0) return [];
+  return [`${'#'.repeat(level)} 前情提要（之前发生的事，接着演下去，不要复述）`, escapeText(summary, macros), ''];
+}
+
+/**
+ * One character's living state: relationship numbers, mood and place, what it
+ * remembers about the user, the situation in force and the conditional rules
+ * that currently hold. Computed by the Host from the story store.
+ */
+function storyPart(data, macros, level) {
+  if (data === null || typeof data !== 'object') return [];
+  const h = '#'.repeat(level);
+  const esc = (text) => escapeText(text, macros);
+  const lines = [];
+  const state = data.state;
+  if (state !== null && typeof state === 'object') {
+    const facts = [`好感 ${state.affection}/100（${state.affectionLabel ?? ''}）`, `信任 ${state.trust}/100`];
+    if (state.mood) facts.push(`心情：${state.mood}`);
+    if (state.location) facts.push(`地点：${state.location}`);
+    for (const [key, value] of Object.entries(state.vars ?? {})) facts.push(`${key}：${value}`);
+    lines.push(`${h} 当前状态（对${macros.user}）`, esc(facts.join(' · ')),
+      '让语气和行为与状态一致：好感、信任越高越亲近坦率，越低越疏离戒备；心情与地点影响言行。不要在台词里直接说出这些数值。', '');
+  }
+  const memories = Array.isArray(data.memories) ? data.memories.filter((text) => typeof text === 'string' && text.trim().length > 0) : [];
+  if (memories.length > 0) {
+    lines.push(`${h} ${macros.char}记得的事（与${macros.user}的过往，自然地体现，不要逐条复述）`, esc(memories.map((text) => `- ${text.trim()}`).join('\n')), '');
+  }
+  if (data.situation !== null && typeof data.situation === 'object' && typeof data.situation.content === 'string' && data.situation.content.trim().length > 0) {
+    lines.push(`${h} 当前情境：${esc(String(data.situation.title ?? '').trim())}（按这一情境下的表现来演）`, esc(data.situation.content.trim()), '');
+  }
+  const conditions = Array.isArray(data.conditions) ? data.conditions.filter((text) => typeof text === 'string' && text.trim().length > 0) : [];
+  if (conditions.length > 0) {
+    lines.push(`${h} 此刻生效的表现`, esc(conditions.map((text) => `- ${text.trim()}`).join('\n')), '');
+  }
+  return lines;
 }
 
 /**
@@ -553,7 +601,8 @@ function cardParts(card, options, macros, layout) {
   if (typeof sections.reminder === 'string' && sections.reminder.trim().length > 0) {
     reminder.push(`${h2} 每轮提醒`, esc(sections.reminder.trim()), '');
   }
-  return { core, loreAlways, loreKeyword, examples, opening, reminder };
+  const story = storyPart(options.story?.perCard?.[card.id] ?? null, macros, layout.level);
+  return { core, loreAlways, loreKeyword, examples, opening, reminder, story };
 }
 
 /**

@@ -8,6 +8,7 @@ import { extractPngCardText, isPng, placeholderPng } from './lib/png.js';
 import { avatarCrop, imageSize } from './lib/image.js';
 import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards, conversationContext } from './index.js';
 import { extractDocxText } from './lib/docx.js';
+import { StoryStore, activeSituation, conditionVars, detectOoc, evalCondition, normalizeState, parseConditions, parseSituations } from './lib/story.js';
 import { extractDocument } from './lib/ingest.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
@@ -888,6 +889,37 @@ source:
   const edge = avatarCrop({ x: 0.9, y: 0.9, width: 0.5, height: 0.5 }, 400, 600);
   check('crop stays inside image', edge.x + edge.size <= 400 && edge.y + edge.size <= 600, JSON.stringify(edge));
   check('tiny box rejected', avatarCrop({ x: 0, y: 0, width: 0.001, height: 0.001 }, 400, 600) === null);
+
+  // Story state: conditions, situations, OOC heuristics, memories, branches.
+  const vars = conditionVars(normalizeState({ affection: 72, trust: 30, mood: '生气', location: '学校天台', vars: { 体力: 40 } }), { turns: 9 });
+  check('condition >=', evalCondition('好感 >= 60', vars) && !evalCondition('好感 >= 80', vars));
+  check('condition and / or', evalCondition('好感 > 60 且 信任 < 50', vars) && evalCondition('好感 > 90 或 心情 = 生气', vars) && !evalCondition('好感 > 90 and 信任 > 90', vars));
+  check('condition text ops', evalCondition('地点 包含 学校', vars) && evalCondition('心情是生气', vars) && evalCondition('心情不是开心', vars) && evalCondition('地点 不包含 家', vars));
+  check('condition custom var and turns', evalCondition('体力 <= 40', vars) && evalCondition('轮数 >= 9', vars));
+  check('malformed condition is false', !evalCondition('随便写写', vars) && !evalCondition('', vars));
+  const rules = parseConditions('- 当好感 >= 60 时：说话更坦率\n- 心情 = 生气：回答变短\n随便一行');
+  check('condition rules parse', rules.length === 2 && rules[0].when === '好感 >= 60' && rules[1].text === '回答变短', JSON.stringify(rules));
+  const situations = parseSituations('### 日常\n轻松\n\n### 战斗\n- keys: 剑, 敌人\n冷静简短\n\n### 亲密\n- when: 好感 >= 85\n温柔');
+  check('situations parse', situations.length === 3 && situations[1].keys.includes('敌人') && situations[2].when === '好感 >= 85');
+  check('situation by keyword', activeSituation(situations, vars, '敌人来了')?.title === '战斗');
+  check('situation by state scene wins', activeSituation(situations, { ...vars, scene: '日常' }, '敌人来了')?.title === '日常');
+  check('situation by condition', activeSituation(situations, { ...vars, affection: 90 }, '')?.title === '亲密');
+  check('no situation without a match', activeSituation(situations, vars, '今天天气不错') === null);
+  check('OOC: AI self-reference', detectOoc('作为一个AI，我没有感情。') === '自称 AI' && detectOoc("As an AI, I can't.") === '自称 AI');
+  check('OOC: assistant tone', detectOoc('好的！以下是三个建议：') === '助手腔');
+  check('OOC: speaking for the user', detectOoc('白鹭：进来。\n阿青：谢谢！', { userName: '阿青' }) === '替用户说话');
+  check('OOC: in-character text passes', detectOoc('……进来吧，把门关上。外面风大。') === null);
+  const storyStore = new StoryStore(dir);
+  storyStore.addMemories('heron', ['记得A', '记得A', '记得B'], { sessionId: 'root', replies: 2 });
+  storyStore.addMemories('heron', ['记得C'], { sessionId: 'root', replies: 6 });
+  check('memories dedupe', storyStore.memories('heron').length === 3);
+  storyStore.recordTurn('root', { seq: 3, replies: 2, anchors: ['u1', 'u2'] });
+  storyStore.applyKeeper('root', { summary: '后来的事', states: { heron: { affection: 80 } } });
+  storyStore.recordTurn('root', { seq: 9, replies: 6, anchors: ['u1', 'u2', 'u3'] });
+  const branch = storyStore.branch('root', 'kid', 5);
+  check('branch takes the snapshot before the cut', branch.summary === '' && branch.states.heron === undefined && branch.parentSessionId === 'root', JSON.stringify(branch));
+  check('branch hides later memories', storyStore.visibleMemories('heron', branch).map((item) => item.text).join() === '记得A,记得B');
+  check('parent found by anchors', storyStore.findParentByAnchors(['u1', 'u2'], 'other') === 'root');
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {
