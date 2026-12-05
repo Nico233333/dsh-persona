@@ -15,12 +15,14 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
-import { SECTION_KEYS, normalizeOptions, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
+import { SECTION_KEYS, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
 import { readFileSync, statSync } from 'node:fs';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
+/** Archive password for one import request (URI-encoded), kept out of the URL and logs. */
+const PASSWORD_HEADER = 'x-dsh-persona-password';
 const MAX_BODY_BYTES = 1024 * 1024;
 /** Character-card uploads (PNG covers can be a few MB); the JSON routes stay small. */
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -103,12 +105,15 @@ function messageText(message) {
  * @param {any} agent live agent.
  * @param {string|undefined} pending the user message about to enter this turn.
  * @param {number} depth user turns to look back (0 = only the pending message).
- * @returns {{ recentText: string|undefined, firstTurn: boolean }}
+ * @param {{ countReplies?: boolean }} [extra] also count every character reply (group round-robin).
+ * @returns {{ recentText: string|undefined, firstTurn: boolean, replies: number, latestUserText: string }}
  */
-export function conversationContext(agent, pending, depth) {
+export function conversationContext(agent, pending, depth, extra = {}) {
   const parts = [];
   let firstTurn = false;
   let readable = false;
+  let replies = 0;
+  let latestUserText = typeof pending === 'string' ? pending.trim() : '';
   try {
     const session = agent?.session;
     const events = typeof session?.ownEvents === 'function' ? session.ownEvents() : null;
@@ -125,15 +130,17 @@ export function conversationContext(agent, pending, depth) {
             if (users < depth) parts.unshift(text);
           }
         } else if (event?.type === 'user/message') {
-          if (users < depth) {
-            const text = messageText(event.data);
-            if (text.length > 0) parts.unshift(text);
-          }
+          const text = messageText(event.data);
+          if (latestUserText.length === 0 && text.length > 0) latestUserText = text;
+          if (users < depth && text.length > 0) parts.unshift(text);
           users += 1;
         }
-        if (sawReply && users >= depth) break;
+        if (sawReply && users >= depth && latestUserText.length > 0) break;
       }
       firstTurn = !sawReply;
+      if (extra.countReplies === true) {
+        replies = events.filter((event) => event?.type === 'assistant/message' && messageText(event.data?.message).length > 0).length;
+      }
     }
   } catch {
     readable = false;
@@ -141,7 +148,7 @@ export function conversationContext(agent, pending, depth) {
   if (!readable) firstTurn = false;
   if (typeof pending === 'string' && pending.trim().length > 0) parts.push(pending.trim());
   const recentText = parts.join('\n').slice(-12000);
-  return { recentText: recentText.length > 0 ? recentText : undefined, firstTurn };
+  return { recentText: recentText.length > 0 ? recentText : undefined, firstTurn, replies, latestUserText };
 }
 
 /**
@@ -296,10 +303,40 @@ function buildState(deps, sessionId) {
       }
       : null,
     loginAt: state.updatedAt,
+    global: {
+      members: state.members.map((id) => byId.get(id)).filter(Boolean).map(memberSummary),
+      groupMode: state.groupMode,
+    },
+    conversation: conversationMount(store, byId, sessionId),
     config: store.config(),
     recent: store.readAudit(20),
     cards: cards.map((card) => cardSummary(card, stats)),
     drafts: store.listDrafts().filter((draft) => draft.broken !== true).map(draftSummary),
+  };
+}
+
+/** @param {Record<string, any>} card */
+function memberSummary(card) {
+  return { id: card.id, name: card.name, avatar: card.avatar ?? '' };
+}
+
+/**
+ * What one conversation uses: its own mount when it has one, else the global
+ * mount. Null when no conversation id was given.
+ * @param {PersonaStore} store
+ * @param {Map<string, Record<string, any>>} byId usable cards.
+ * @param {string|undefined} sessionId
+ */
+function conversationMount(store, byId, sessionId) {
+  if (!isSafeSessionId(sessionId)) return null;
+  const own = store.sessionMounts()[sessionId];
+  const effective = store.effective(sessionId);
+  return {
+    sessionId,
+    override: own !== undefined,
+    muted: own !== undefined && effective === null,
+    members: (effective?.personaIds ?? []).map((id) => byId.get(id)).filter(Boolean).map(memberSummary),
+    groupMode: effective?.groupMode ?? 'natural',
   };
 }
 
@@ -872,6 +909,32 @@ export async function combineCards(ctx, store, cardIds) {
  * @param {string} draftId
  * @param {{ login?: boolean }} options
  */
+/**
+ * Web-enrich several promoted cards one after another (best-effort).
+ * @param {{ ctx: any, store: PersonaStore }} deps
+ * @param {string[]} cardIds
+ */
+export async function enrichSequentially(deps, cardIds) {
+  let enriched = 0;
+  for (const id of cardIds) {
+    const card = deps.store.getCard(id);
+    if (card === null) continue;
+    try {
+      const result = await aiEnrichCard(deps.ctx, deps.store, card, {
+        subject: card.name,
+        work: card.source?.work ?? '',
+        needsSupplement: true,
+        searchQueries: [],
+      });
+      if (result?.ok === true) enriched += 1;
+    } catch {
+      /* one failed lookup must not stop the rest */
+    }
+  }
+  deps.store.appendAudit({ type: 'batch-enrich', total: cardIds.length, enriched });
+  return enriched;
+}
+
 async function promoteWithEnrichment(deps, store, draftId, options = {}) {
   const promoted = store.promoteDraft(draftId);
   let enrichment = null;
@@ -1063,6 +1126,24 @@ async function applyAction(deps, body) {
       store.setGlobal(null);
       break;
     }
+    case 'setGlobalMembers': {
+      const ids = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
+      if (ids.some((id) => !store.hasPersona(id))) return { ok: false, error: 'card-not-found', message: '有卡片不存在' };
+      store.setGlobalMembers(ids, body.groupMode);
+      break;
+    }
+    case 'mountSession': {
+      if (sessionId === undefined) return { ok: false, error: 'invalid-session-id', message: '没有对话 id' };
+      const ids = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
+      if (ids.some((id) => !store.hasPersona(id))) return { ok: false, error: 'card-not-found', message: '有卡片不存在' };
+      store.setSessionMembers(sessionId, ids, body.groupMode);
+      break;
+    }
+    case 'followGlobal': {
+      if (sessionId === undefined) return { ok: false, error: 'invalid-session-id', message: '没有对话 id' };
+      store.clearSession(sessionId);
+      break;
+    }
     case 'loginDraft': {
       if (cardId === undefined || !store.hasDraft(cardId)) return { ok: false, error: 'draft-not-found' };
       const outcome = await promoteWithEnrichment(deps, store, cardId, { login: true });
@@ -1091,16 +1172,22 @@ async function applyAction(deps, body) {
       const requested = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
       const ids = requested.length > 0 ? requested : store.listDrafts().map((draft) => draft.id);
       let promoted = 0;
+      const toEnrich = [];
       for (const id of ids.slice(0, 50)) {
         if (!store.hasDraft(id)) continue;
         try {
-          store.promoteDraft(id);
+          const card = store.promoteDraft(id);
           promoted += 1;
+          if (typeof card.source?.work === 'string' && card.source.work.length > 0) toEnrich.push(card.id);
         } catch {
           /* one bad draft must not stop the batch */
         }
       }
-      resultExtra = { promoted };
+      // Group drafts know their work: enrich them one by one in the background,
+      // so saving stays instant; the page picks the results up on its next poll.
+      const enriching = store.config().enrichFromWeb !== false ? toEnrich.length : 0;
+      if (enriching > 0) void enrichSequentially(deps, toEnrich);
+      resultExtra = { promoted, enriching };
       break;
     }
     case 'combineCards': {
@@ -1396,12 +1483,15 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 200, { ok: true, text: '', effective: null });
         return;
       }
-      const card = deps.store.getCard(effective.personaId);
-      if (card === null) {
+      const cards = effective.personaIds.map((id) => deps.store.getCard(id)).filter((card) => card !== null);
+      if (cards.length === 0) {
         sendJson(res, 200, { ok: true, text: '', effective: null });
         return;
       }
-      const text = renderPersona(card, renderOptionsFor(card, deps.store.config()));
+      const options = renderOptionsFor(cards[0], deps.store.config());
+      const text = cards.length > 1
+        ? renderGroup(cards, { ...options, groupMode: effective.groupMode })
+        : renderPersona(cards[0], options);
       sendJson(res, 200, { ok: true, text, effective });
       return;
     }
@@ -1536,6 +1626,33 @@ async function handleRequest(deps, req, res) {
       }
       return;
     }
+    if (rest === '/avatar-crops' || rest === '/avatar-crops/') {
+      sendJson(res, 200, { ok: true, crops: deps.store.pendingAvatarCrops() });
+      return;
+    }
+    if (rest === '/avatar' || rest === '/avatar/') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (req.headers[ACTION_HEADER] !== '1') {
+        sendJson(res, 403, { ok: false, error: 'missing-action-header' });
+        return;
+      }
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      try {
+        const bytes = await readBodyBytes(req, 4 * 1024 * 1024);
+        const avatar = deps.store.setAvatarImage(id, new Uint8Array(bytes));
+        sendJson(res, 200, { ok: true, avatar });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: 'avatar-failed', message: String(error?.message ?? error) });
+      }
+      return;
+    }
     if (rest === '/image' || rest === '/image/') {
       const id = url.searchParams.get('id') ?? '';
       try {
@@ -1571,9 +1688,16 @@ async function handleRequest(deps, req, res) {
       }
       const aiEnabled = url.searchParams.get('ai') !== '0';
       const login = url.searchParams.get('login') === '1';
+      let password;
+      try {
+        const header = req.headers[PASSWORD_HEADER];
+        password = typeof header === 'string' && header.length > 0 ? decodeURIComponent(header) : undefined;
+      } catch {
+        password = undefined;
+      }
       let extraction;
       try {
-        extraction = extractDocument(bytes);
+        extraction = extractDocument(bytes, { password });
       } catch (error) {
         sendJson(res, 400, { ok: false, error: 'parse-failed', message: String(error?.message ?? error) });
         return;
@@ -1582,17 +1706,34 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 400, { ok: false, error: 'unsupported-format', message: extraction.reason });
         return;
       }
+      if (extraction.kind === 'locked') {
+        sendJson(res, 400, { ok: false, error: extraction.code, message: extraction.reason });
+        return;
+      }
+      if (extraction.kind === 'scanned') {
+        // Keep the page images so the user can hand them to a vision model in chat.
+        const pages = [];
+        for (const [index, image] of extraction.images.slice(0, 20).entries()) {
+          try {
+            pages.push(deps.store.saveImage({ data: image, filename: `${filename}-p${index + 1}.jpg` }).id);
+          } catch {
+            /* a page we cannot keep is skipped */
+          }
+        }
+        sendJson(res, 400, { ok: false, error: 'pdf-scanned', message: extraction.reason, pages });
+        return;
+      }
       if (extraction.kind === 'bundle') {
         const importedMany = [];
         const files = extraction.files.slice(0, 12);
         for (const [index, file] of files.entries()) {
           let nested;
           try {
-            nested = extractDocument(file.data);
+            nested = extractDocument(file.data, { password });
           } catch {
             continue;
           }
-          if (nested.kind === 'bundle' || nested.kind === 'unsupported') continue;
+          if (!['text', 'png'].includes(nested.kind)) continue;
           const outcome = await importOne(deps, nested, file.name, { aiEnabled, login: login && index === 0 });
           if (outcome.imported !== undefined) importedMany.push(outcome.imported);
           else if (outcome.aiSplit !== undefined) {
@@ -1718,20 +1859,31 @@ export function apply(ctx) {
     if (typeof sessionId !== 'string') return '';
     const effective = store.effective(sessionId);
     if (effective === null) return '';
-    const card = store.getCard(effective.personaId);
-    if (card === null) return '';
+    const cards = effective.personaIds.map((id) => store.getCard(id)).filter((card) => card !== null);
+    if (cards.length === 0) return '';
+    const card = cards[0];
     const config = store.config();
     const examplesMode = normalizeOptions(card.options).examples;
     const key = `${sessionId}:${card.id}`;
     const firstSighting = !examplesSeen.has(key);
     if (examplesMode === 'once' && firstSighting) examplesSeen.add(key);
-    const conversation = conversationContext(agent, lastUserText.get(sessionId), config.loreScanDepth);
-    return renderPersona(card, renderOptionsFor(card, config, {
+    const group = cards.length > 1;
+    const conversation = conversationContext(agent, lastUserText.get(sessionId), config.loreScanDepth, {
+      countReplies: group && effective.groupMode === 'round',
+    });
+    const options = renderOptionsFor(card, config, {
       includeExamples: examplesMode === 'always' || (examplesMode === 'once' && firstSighting),
       userText: conversation.recentText,
       firstTurn: conversation.firstTurn,
       greetingSeed: sessionId,
-    }));
+    });
+    if (!group) return renderPersona(card, options);
+    return renderGroup(cards, {
+      ...options,
+      groupMode: effective.groupMode,
+      replies: conversation.replies,
+      latestUserText: conversation.latestUserText,
+    });
   }
 
   /**

@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
-import { parseCard, renderPersona, selectLore, splitGreetings, joinGreetings, normalizeOptions, serializeCard } from './lib/cards.js';
-import { extractPngCardText, isPng } from './lib/png.js';
+import { parseCard, renderPersona, renderGroup, selectLore, splitGreetings, joinGreetings, normalizeOptions, serializeCard } from './lib/cards.js';
+import { extractPngCardText, isPng, placeholderPng } from './lib/png.js';
+import { avatarCrop, imageSize } from './lib/image.js';
 import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards, conversationContext } from './index.js';
 import { extractDocxText } from './lib/docx.js';
 import { extractDocument } from './lib/ingest.js';
@@ -836,6 +837,57 @@ source:
   check('config lore depth clamped', store.config().loreScanDepth === 10);
   const previewWithUser = renderPreviewCard({ name: '白鹭', sections: { scenario: '{{user}} 来了。' } }, undefined, 60000, store.config());
   check('preview uses user persona', previewWithUser.text.includes('旅人 来了') && previewWithUser.text.includes('迷路的邮差'));
+
+
+  // ---- v2.1: per-conversation mounts and group chat -----------------------
+  const memberA = store.createCard({ name: '甲（剑客）', sections: { identity: '{{char}} 是剑客。', opening: '拔剑吧。' } });
+  const memberB = store.createCard({ name: '乙', sections: { identity: '{{char}} 是医生。', reminder: '乙说话很轻。' } });
+  store.setGlobal(memberA.id);
+  store.setSessionMembers('sess-a', [memberB.id]);
+  check('session mount overrides global', store.effective('sess-a')?.personaId === memberB.id && store.effective('sess-a')?.scope === 'session');
+  check('other sessions follow global', store.effective('sess-b')?.personaId === memberA.id && store.effective('sess-b')?.scope === 'global');
+  store.setSessionMembers('sess-c', []);
+  check('empty session mount mutes persona', store.effective('sess-c') === null);
+  store.clearSession('sess-c');
+  check('follow global again', store.effective('sess-c')?.personaId === memberA.id);
+  store.setSessionMembers('sess-g', [memberA.id, memberB.id, memberA.id], 'round');
+  const groupEffective = store.effective('sess-g');
+  check('group members deduped', groupEffective.personaIds.join(',') === `${memberA.id},${memberB.id}` && groupEffective.groupMode === 'round');
+  store.setGlobalMembers([memberA.id, memberB.id]);
+  check('global group', store.state().members.length === 2 && store.state().activePersonaId === memberA.id);
+  store.deleteCard(memberB.id);
+  check('deleting a card leaves every mount', store.state().members.join(',') === memberA.id
+    && store.effective('sess-a') === null && store.effective('sess-g').personaIds.join(',') === memberA.id);
+  const memberC = store.createCard({ name: '丙', sections: { identity: '{{char}} 是诗人。' } });
+  const groupCards = [store.getCard(memberA.id), store.getCard(memberC.id)];
+  const groupText = renderGroup(groupCards, { userName: '旅人', openingMode: 'first', firstTurn: true, maxChars: 60000 });
+  check('group rules list members', groupText.includes('同时扮演以下 2 个角色：甲（剑客）、丙'), groupText);
+  check('group resolves {{char}} per member', groupText.includes('甲（剑客） 是剑客') && groupText.includes('丙 是诗人'));
+  check('group first speaker opens', groupText.includes('由「甲（剑客）」以下面这段开场白开场') && groupText.includes('拔剑吧'));
+  check('group never speaks for user', groupText.includes('不要替旅人说话'));
+  const roundText = renderGroup(groupCards, { groupMode: 'round', replies: 3, maxChars: 60000 });
+  check('round robin picks next speaker', roundText.includes('本轮由「丙」主要发言'), roundText.slice(0, 600));
+  const mentionText = renderGroup(groupCards, { latestUserText: '甲，你怎么看？', maxChars: 60000 });
+  check('mention by short name', mentionText.includes('点名了「甲（剑客）」'));
+  check('single member group renders as persona', renderGroup([groupCards[0]], { maxChars: 60000 }).includes('<persona id="'));
+  store.setGlobal(null);
+
+
+  // ---- v2.1: avatar crop planning ----------------------------------------
+  const jpegHeader = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x01, 0x90, 0x03, 0, 0, 0, 0, 0, 0, 0, 0]);
+  check('jpeg size', JSON.stringify(imageSize(jpegHeader)) === JSON.stringify({ width: 400, height: 600 }), JSON.stringify(imageSize(jpegHeader)));
+  const gifHeader = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.from([0x20, 0x03, 0x58, 0x02]), Buffer.alloc(20)]);
+  check('gif size', imageSize(gifHeader)?.width === 800 && imageSize(gifHeader)?.height === 600);
+  const webpHeader = Buffer.alloc(30);
+  webpHeader.write('RIFF', 0, 'latin1'); webpHeader.write('WEBP', 8, 'latin1'); webpHeader.write('VP8X', 12, 'latin1');
+  webpHeader.writeUIntLE(1023, 24, 3); webpHeader.writeUIntLE(767, 27, 3);
+  check('webp size', imageSize(webpHeader)?.width === 1024 && imageSize(webpHeader)?.height === 768);
+  check('png size', imageSize(placeholderPng())?.height === 600);
+  const standing = avatarCrop({ x: 0.1, y: 0.1, width: 0.3, height: 0.8 }, 400, 600);
+  check('standing figure crop is a top square', standing.size === 132 && standing.y < 60 && standing.x >= 0, JSON.stringify(standing));
+  const edge = avatarCrop({ x: 0.9, y: 0.9, width: 0.5, height: 0.5 }, 400, 600);
+  check('crop stays inside image', edge.x + edge.size <= 400 && edge.y + edge.size <= 600, JSON.stringify(edge));
+  check('tiny box rejected', avatarCrop({ x: 0, y: 0, width: 0.001, height: 0.001 }, 400, 600) === null);
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {
