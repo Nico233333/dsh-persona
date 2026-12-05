@@ -1587,6 +1587,10 @@ async function applyAction(deps, body) {
       const ids = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
       if (ids.some((id) => !store.hasPersona(id))) return { ok: false, error: 'card-not-found', message: '有卡片不存在' };
       store.setSessionMembers(sessionId, ids, body.groupMode);
+      // An OOC flag belongs to the reply of the cast that wrote it.
+      if (deps.stories?.has(sessionId) && deps.stories.get(sessionId).ooc !== null) {
+        deps.stories.update(sessionId, (story) => { story.ooc = null; });
+      }
       break;
     }
     case 'followGlobal': {

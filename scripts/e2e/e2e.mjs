@@ -469,7 +469,10 @@ if (cardsTabFirst !== undefined) {
   await settle();
 }
 check('page shows the imported card', text().includes('白鹭'), text().slice(0, 300));
-check('card tile offers PNG export', [...window.document.querySelectorAll('option')].some((option) => option.textContent.includes('酒馆角色卡 PNG')));
+const exportButton = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim() === '导出 ▾');
+if (exportButton !== undefined) await act(async () => { exportButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+check('card tile offers PNG export', [...window.document.querySelectorAll('[role="menuitem"]')].some((item) => item.textContent.includes('酒馆角色卡 PNG')));
+if (exportButton !== undefined) await act(async () => { window.dispatchEvent(new window.MouseEvent('click')); });
 
 const settingsTab = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim() === '设置');
 if (settingsTab !== undefined) {
@@ -540,6 +543,12 @@ await act(async () => { root.unmount(); });
       React.createElement(components['shell.overlay'])));
   });
   await settle();
+  // The persona page polls the global state; it must not wipe the chip's conversation.
+  const pageHost = window.document.createElement('div');
+  window.document.body.appendChild(pageHost);
+  const pageRoot = createRoot(pageHost);
+  await act(async () => { pageRoot.render(React.createElement(components.main)); });
+  await settle(600);
   const badge = window.document.querySelector('[data-persona-story]');
   check('chip shows affection beside the persona', /♥\d+/.test(badge?.textContent ?? ''), badge?.textContent);
   await act(async () => { badge.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
@@ -561,7 +570,8 @@ await act(async () => { root.unmount(); });
   await act(async () => { branchButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
   await settle(600);
   check('branch button forks from the panel', forks.length === before + 1);
-  await act(async () => { storyRoot.unmount(); });
+  await act(async () => { storyRoot.unmount(); pageRoot.unmount(); });
+  pageHost.remove();
 }
 
 // Import coverage: ZIP64, encrypted ZIP (ZipCrypto + AES), Word 97 .doc, PDF text, scanned PDF.
