@@ -75,6 +75,24 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
 只有主会话注册该段。`inheritToSubagents` 打开时，subagent / teammate / workflow
 子会话也会挂载；关闭时 `syncAgents()` 会把已经挂上的段摘掉。
 
+### 剧情状态（2.2）
+
+`lib/story.js` 的 `StoryStore` 管理随剧情变化的部分，和静态的卡片分开放：
+
+- **每轮结束**（`agent/status` 变成 `idle`）：`turnFacts()` 读出最后一个事件的 seq、角色回复数、
+  用户消息 id，`recordTurn()` 存一个回溯点（摘要 + 各角色状态 + 你的身份，最多 40 个）。
+  距上次整理满 `storyEvery` 轮时，后台跑 `keepStory()`：一次 JSON 模型调用，更新前情提要、
+  状态（好感/信任 0–100，心情，地点，情境，自定义变量）、新记忆、你获得的头衔；
+- **渲染**：`storyOptions()` 把这些交给 `renderPersona` / `renderGroup`，在身份与性格之后输出
+  「对话对象」「前情提要」「当前状态」「记得的事」「当前情境」「此刻生效的表现」；
+- **出戏**：`agent/turn-stopping`（serial，回合关闭前）对最后一条回复跑本地规则 `detectOoc()`。
+  标记模式只写 `story.ooc`；自动模式用 `agent.steer()` 追加一条重写请求，每回合最多一次。
+  dsh 没有给插件删除或替换消息的接口，所以出戏的那条回复会留在记录里，重写是新的一条；
+- **分支**：插件用 Host 的 `sessionController.fork({ sessionId, atSeq })` 在回溯点分支，
+  `branch()` 把那个回溯点的剧情拷给新对话，并记下 `memoryCutoff`，父对话之后学到的记忆不显示。
+  原生「分支」按钮分出的对话没有 `parentSession`，插件在 `agent/created` 里按用户消息 id
+  （fork 会保留原消息 id）找到父对话再接上。
+
 ## 状态与文件
 
 ```
@@ -89,7 +107,9 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
 ├── sources/          导入原文 <id>.raw（不参与注入）
 ├── images/           拆图/头像原图
 ├── avatars/          头像文件
-└── splits/           插画拆分计划 <id>.json
+├── splits/           插画拆分计划 <id>.json
+├── stories/          每个对话的剧情 <sessionId>.json（最多 500 个，旧的先删）
+└── memories/         每个角色的记忆 <cardId>.json（最多 80 条，置顶的不淘汰）
 ```
 
 卡片是单个 Markdown 文件，YAML frontmatter 存元数据（`version: 2`，`options.examples` /

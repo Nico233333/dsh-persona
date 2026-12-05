@@ -71,8 +71,11 @@ const sections = new Map();
 function makeAgent(id) {
   const events = [];
   const scope = makeScope();
+  const steered = [];
   const agent = {
     id,
+    steered,
+    steer: (message) => steered.push(message),
     session: { header: {}, inheritedEventCount: 0, ownEvents: () => events },
     ctx: {
       ...scope,
@@ -101,12 +104,20 @@ const fakeLlm = {
     yield { type: 'text-delta', text: String(llmReply(request.system, prompt) ?? '') };
   },
 };
+const forks = [];
+const fakeController = {
+  async fork(request) {
+    forks.push(request);
+    return { sessionId: `sess-branch-${forks.length}` };
+  },
+};
 const hostCtx = {
   ...hostScope,
   logger: { warn: (...args) => console.warn('[host]', ...args), info() {}, debug() {} },
   get(name) {
     if (name === 'agents') return { list: () => agentsList, get: (id) => agentsList.find((agent) => agent.id === id) };
     if (name === 'llm') return llmReply === null ? undefined : fakeLlm;
+    if (name === 'sessionController') return fakeController;
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-1' }) };
     return undefined;
   },
@@ -268,6 +279,95 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   llmReply = null;
 }
 
+// Living story: snapshots, story keeper (summary, state, memories, titles), OOC, branches.
+{
+  const storyAgent = makeAgent('sess-story');
+  agentsList.push(storyAgent.agent);
+  hostScope.emit('agent/created', { agent: storyAgent.agent });
+  await action({ action: 'mountSession', sessionId: 'sess-story', cardIds: [importedId] });
+  let seq = 0;
+  const say = (role, text) => {
+    const message = { id: `m-${seq}`, role, content: [{ type: 'text', text }] };
+    storyAgent.events.push(role === 'user'
+      ? { seq: seq++, type: 'user/message', data: message }
+      : { seq: seq++, type: 'assistant/message', data: { message } });
+  };
+  const idle = () => storyAgent.scope.emit('agent/status', { agent: storyAgent.agent, status: 'idle' });
+  const story = async () => (await fetch(`${base}/api/dsh/persona/story?sessionId=sess-story`).then((response) => response.json())).story;
+  say('user', '你好'); say('assistant', '……这么晚了，谁？');
+  idle();
+  let view = await story();
+  check('turn end records a story snapshot', view.snapshots.length === 1 && view.snapshots[0].seq === 1 && view.replies === 1, JSON.stringify(view).slice(0, 300));
+  check('no keeper before the interval', llmCalls.every((call) => !call.system.includes('剧情记录员')));
+
+  llmReply = (system) => (system.includes('剧情记录员') ? JSON.stringify({
+    summary: '暴风雨夜，旅人敲开灯塔的门，白鹭让他进屋烤火。',
+    characters: { 白鹭: { affection: 62, trust: 55, mood: '警惕', location: '灯塔一层', vars: { 体温: '偏低' }, memories: ['旅人是迷路的邮差', '旅人怕冷'] } },
+    userTitles: ['灯塔的客人'],
+  }) : '{}');
+  say('user', '我迷路了，能进来吗？'); say('assistant', '……进来吧，把门关上。');
+  idle();
+  say('user', '谢谢，好冷。'); say('assistant', '火炉在那边。');
+  idle();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  view = await story();
+  check('keeper runs every 3 replies', llmCalls.some((call) => call.system.includes('剧情记录员') && call.prompt.includes('好冷')));
+  check('keeper writes summary and state', view.summary.includes('灯塔的门') && view.members[0].state?.affection === 62 && view.members[0].state.location === '灯塔一层', JSON.stringify(view).slice(0, 500));
+  check('keeper adds memories and titles', view.members[0].memories.length === 2 && view.user.titles.includes('灯塔的客人'));
+  let storyPrompt = sections.get('sess-story').text();
+  check('prompt carries summary, state, memories, title', storyPrompt.includes('前情提要') && storyPrompt.includes('好感 62/100') && storyPrompt.includes('旅人怕冷') && storyPrompt.includes('灯塔的客人'), storyPrompt.slice(-900));
+  const chipState = await fetch(`${base}/api/dsh/persona/state?sessionId=sess-story`).then((response) => response.json());
+  check('state route exposes chip facts', chipState.conversation?.story?.affection === 62 && chipState.conversation.story.mood === '警惕', JSON.stringify(chipState.conversation));
+
+  // Manual edits from the panel.
+  await action({ action: 'setStory', sessionId: 'sess-story', states: { [importedId]: { affection: 88 } }, user: { name: '阿青' } });
+  storyPrompt = sections.get('sess-story').text();
+  check('manual state and story identity apply', storyPrompt.includes('好感 88/100') && storyPrompt.includes('名字：阿青'));
+  const memoryId = (await story()).members[0].memories[0].id;
+  await action({ action: 'editMemory', sessionId: 'sess-story', cardId: importedId, memoryId, pinned: true });
+  await action({ action: 'addMemory', sessionId: 'sess-story', cardId: importedId, text: '阿青送过一封信' });
+  view = await story();
+  check('memories can be pinned and added', view.members[0].memories.some((item) => item.pinned) && view.members[0].memories.some((item) => item.text === '阿青送过一封信'));
+
+  // Out of character: mark, then auto rewrite once per turn.
+  say('user', '你是谁？'); say('assistant', '作为一个AI语言模型，我无法拥有真实身份。');
+  await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 4 });
+  view = await story();
+  check('OOC reply is flagged', view.ooc?.reason === '自称 AI' && storyAgent.agent.steered.length === 0, JSON.stringify(view.ooc));
+  const rewrite = await action({ action: 'rewriteOoc', sessionId: 'sess-story' });
+  check('one-click rewrite steers a rewrite request', rewrite.ok !== false && storyAgent.agent.steered.at(-1)?.content[0].text.includes('出戏修正'), JSON.stringify(rewrite).slice(0, 200));
+  await action({ action: 'saveConfig', config: { oocMode: 'auto' } });
+  say('assistant', '有什么可以帮你的吗？');
+  await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 5 });
+  check('auto mode steers once', storyAgent.agent.steered.length === 2);
+  say('assistant', '我是一个AI助手。');
+  await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 5 });
+  check('auto mode never loops within a turn', storyAgent.agent.steered.length === 2);
+  say('assistant', '……我是白鹭，这座灯塔的看守。');
+  await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 5 });
+  check('an in-character reply clears the flag', (await story()).ooc === null);
+  await action({ action: 'saveConfig', config: { oocMode: 'mark' } });
+
+  // Branch from the first snapshot through the host fork.
+  const branched = await action({ action: 'branchStory', sessionId: 'sess-story', atSeq: 1 });
+  check('branch forks at the snapshot', branched.branchSessionId === 'sess-branch-1' && forks[0]?.atSeq === 1 && forks[0].sessionId === 'sess-story', JSON.stringify(branched).slice(0, 300));
+  const child = (await fetch(`${base}/api/dsh/persona/story?sessionId=sess-branch-1`).then((response) => response.json())).story;
+  check('branch restores the story at that point', child.summary === '' && child.members[0]?.state === null && child.parent?.sessionId === 'sess-story', JSON.stringify(child).slice(0, 400));
+  check('branch hides memories learned after it', child.members[0].memories.every((item) => item.text === '阿青送过一封信' || item.pinned === false) && !child.members[0].memories.some((item) => item.text === '旅人怕冷'), JSON.stringify(child.members[0].memories));
+  check('parent lists the branch', branched.story.children.some((entry) => entry.sessionId === 'sess-branch-1'));
+
+  // A native fork (the host's own 分支 button) is recognised by shared message ids.
+  const native = makeAgent('sess-native');
+  native.agent.session.inheritedEventCount = 4;
+  native.events.push(...storyAgent.events.slice(0, 4));
+  agentsList.push(native.agent);
+  hostScope.emit('agent/created', { agent: native.agent });
+  const nativeStory = (await fetch(`${base}/api/dsh/persona/story?sessionId=sess-native`).then((response) => response.json())).story;
+  check('native fork inherits the story', nativeStory.parent?.sessionId === 'sess-story' && nativeStory.forkedFrom?.replies === 2, JSON.stringify(nativeStory).slice(0, 300));
+  check('native fork keeps the mount', sections.get('sess-native')?.text().includes('白鹭'));
+  llmReply = null;
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -368,6 +468,39 @@ await settle();
 check('group formed from the panel', sections.get('sess-other').text().includes('同时扮演以下 2 个角色'));
 check('chip shows group', window.document.querySelector('button[aria-label]')?.textContent.includes('群聊'), window.document.querySelector('button[aria-label]')?.textContent);
 await act(async () => { root.unmount(); });
+
+// Story tab: the chip shows relationship facts; the panel edits story state and branches.
+{
+  const storyRoot = createRoot(window.document.getElementById('root'));
+  await act(async () => {
+    storyRoot.render(React.createElement(React.Fragment, null,
+      React.createElement(components['conversation.input.left'], { sessionId: 'sess-story' }),
+      React.createElement(components['shell.overlay'])));
+  });
+  await settle();
+  const badge = window.document.querySelector('[data-persona-story]');
+  check('chip shows affection beside the persona', badge?.textContent.includes('♥88'), badge?.textContent);
+  await act(async () => { badge.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle(600);
+  check('story tab opens from the badge', text().includes('前情提要') && text().includes('剧情线') && text().includes('记得的事'), text().slice(0, 500));
+  check('story tab lists memories and titles', text().includes('阿青送过一封信') && text().includes('灯塔的客人'));
+  const memoryInput = window.document.querySelector('input[aria-label="让白鹭记住"]');
+  const setValue = async (element, value) => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set;
+    await act(async () => {
+      setter.call(element, value);
+      element.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+  };
+  await setValue(memoryInput, '阿青喜欢热可可');
+  check('remember button adds a memory', await clickText('记住') && text().includes('阿青喜欢热可可'));
+  const before = forks.length;
+  const branchButton = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim() === '从这里分支');
+  await act(async () => { branchButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle(600);
+  check('branch button forks from the panel', forks.length === before + 1);
+  await act(async () => { storyRoot.unmount(); });
+}
 
 // Import coverage: ZIP64, encrypted ZIP (ZipCrypto + AES), Word 97 .doc, PDF text, scanned PDF.
 {

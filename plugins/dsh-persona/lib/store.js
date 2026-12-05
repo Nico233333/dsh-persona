@@ -29,6 +29,7 @@ const MAX_SESSION_MOUNTS = 500;
 const MAX_GROUP_MEMBERS = 6;
 /** How a group chat picks who speaks: the model decides, or members take turns. */
 export const GROUP_MODES = ['natural', 'round'];
+export const OOC_MODES = ['off', 'mark', 'auto'];
 
 /** @param {unknown} value @returns {string[]} unique, safe card ids, capped. */
 function normalizeMembers(value) {
@@ -159,6 +160,8 @@ function mapSillyTavernCard(input) {
   const own = data.extensions?.dsh_persona;
   if (own !== null && typeof own === 'object') {
     if (text(own.style).length > 0) sections.style = text(own.style);
+    if (text(own.situations).length > 0) sections.situations = text(own.situations);
+    if (text(own.conditions).length > 0) sections.conditions = text(own.conditions);
     if (typeof own.boundaries === 'string') {
       if (text(own.boundaries).length > 0) sections.boundaries = text(own.boundaries);
       else delete sections.boundaries;
@@ -232,7 +235,15 @@ export function toCharacterCardV2(card) {
       tags: card.tags ?? [],
       creator: 'dsh-persona',
       character_version: '1.0',
-      extensions: { dsh_persona: { id: card.id, style: sections.style ?? '', boundaries: sections.boundaries ?? '' } },
+      extensions: {
+        dsh_persona: {
+          id: card.id,
+          style: sections.style ?? '',
+          boundaries: sections.boundaries ?? '',
+          situations: sections.situations ?? '',
+          conditions: sections.conditions ?? '',
+        },
+      },
       character_book: {
         name: `${card.name} 的设定`,
         extensions: {},
@@ -308,6 +319,11 @@ export class PersonaStore {
       userName: clampString(raw.userName).trim().slice(0, 40),
       userPersona: clampString(raw.userPersona).trim().slice(0, 2000),
       loreScanDepth: Math.min(10, Math.max(0, depth)),
+      memory: raw.memory !== false,
+      storyKeeper: raw.storyKeeper !== false,
+      storyEvery: Number.isFinite(raw.storyEvery) ? Math.min(20, Math.max(1, Math.round(raw.storyEvery))) : 3,
+      oocMode: OOC_MODES.includes(raw.oocMode) ? raw.oocMode : 'mark',
+      growth: raw.growth !== false,
     };
   }
 
@@ -330,6 +346,13 @@ export class PersonaStore {
       loreScanDepth: Number.isFinite(patch?.loreScanDepth)
         ? Math.min(10, Math.max(0, Math.round(patch.loreScanDepth)))
         : current.loreScanDepth,
+      memory: typeof patch?.memory === 'boolean' ? patch.memory : current.memory,
+      storyKeeper: typeof patch?.storyKeeper === 'boolean' ? patch.storyKeeper : current.storyKeeper,
+      storyEvery: Number.isFinite(patch?.storyEvery)
+        ? Math.min(20, Math.max(1, Math.round(patch.storyEvery)))
+        : current.storyEvery,
+      oocMode: OOC_MODES.includes(patch?.oocMode) ? patch.oocMode : current.oocMode,
+      growth: typeof patch?.growth === 'boolean' ? patch.growth : current.growth,
     };
     this.writeJson(join(this.root, 'config.json'), next);
     this.appendAudit({ type: 'config-save', config: { ...next, userPersona: next.userPersona.length > 0 ? `(${next.userPersona.length} 字)` : '' } });

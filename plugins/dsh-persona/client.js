@@ -36,9 +36,11 @@ window.__ModuleLoader__.load({
       scanned: null,
       tab: 'cards',
       quickOpen: false,
+      quickTab: 'mount',
     };
     let inflight = null;
     let layoutApi = null;
+    let clientCtx = null;
 
     function emit() {
       for (const listener of listeners) listener();
@@ -80,8 +82,8 @@ window.__ModuleLoader__.load({
     }
 
     /** Open the compact mount/unmount panel anchored above the composer. */
-    function openQuick(sessionId) {
-      patch({ quickOpen: true });
+    function openQuick(sessionId, tab) {
+      patch({ quickOpen: true, quickTab: tab ?? 'mount' });
       void loadState(sessionId ?? null);
     }
 
@@ -479,7 +481,236 @@ window.__ModuleLoader__.load({
       avatarCircle(inherited === false ? '禁' : login?.name ?? '空', 18),
       h('span', {
         style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 },
-      }, label));
+      }, label),
+      storyBadge(conversation?.story ?? null, sessionId));
+    }
+
+    /**
+     * Relationship facts beside the chip: affection, mood, place, and a
+     * warning when the last reply broke character (opens the story tab).
+     */
+    function storyBadge(story, sessionId) {
+      if (story === null || story === undefined) return null;
+      const parts = [];
+      if (Number.isFinite(story.affection)) parts.push(`♥${story.affection}`);
+      if (story.mood) parts.push(story.mood);
+      if (story.location) parts.push(story.location);
+      const title = [
+        Number.isFinite(story.affection) ? `好感 ${story.affection}/100` : '',
+        Number.isFinite(story.trust) ? `信任 ${story.trust}/100` : '',
+        story.mood ? `心情：${story.mood}` : '',
+        story.location ? `地点：${story.location}` : '',
+        story.ooc ? `上一条回复可能出戏（${story.ooc.reason}），点开可让角色重写` : '',
+      ].filter(Boolean).join(' · ');
+      if (parts.length === 0 && !story.ooc) return null;
+      return h('span', {
+        title,
+        'data-persona-story': '1',
+        role: 'button',
+        onClick: (event) => {
+          event.stopPropagation();
+          openQuick(sessionId, 'story');
+        },
+        style: { display: 'inline-flex', gap: 4, alignItems: 'center', fontSize: 11, color: COLORS.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 120 },
+      },
+      story.ooc ? h('span', { style: { color: COLORS.warn, fontWeight: 600 } }, '⚠出戏') : null,
+      parts.length > 0 ? h('span', null, parts.join(' · ')) : null);
+    }
+
+    /** Open a conversation in the workspace, when the host exposes that. */
+    function openSession(sessionId) {
+      const workspace = clientCtx?.get?.('uiWorkspace') ?? null;
+      if (workspace !== null && typeof workspace.openSession === 'function') {
+        try {
+          workspace.openSession(sessionId);
+          closeQuick();
+          return;
+        } catch {
+          /* fall through to the hint */
+        }
+      }
+      toast(`在左侧对话列表里打开：${sessionId}`, 'info');
+    }
+
+    /**
+     * The 「剧情」 tab of the quick panel: plot summary, each member's state and
+     * memories, the user's identity in this story, the OOC warning with its
+     * one-click rewrite, and the branch line with 「从这里分支」.
+     */
+    function StoryTab(props) {
+      const { sessionId } = props;
+      const [story, setStory] = React.useState(null);
+      const [error, setError] = React.useState(null);
+      const [pending, setPending] = React.useState(null);
+      const [summary, setSummary] = React.useState('');
+      const [drafts, setDrafts] = React.useState({});
+      const [memoryText, setMemoryText] = React.useState({});
+      const [user, setUser] = React.useState({ name: '', persona: '' });
+
+      const adopt = (next) => {
+        if (next === null || next === undefined) return;
+        setStory(next);
+        setSummary(next.summary ?? '');
+        setUser({ name: next.user?.name ?? '', persona: next.user?.persona ?? '' });
+        setDrafts({});
+      };
+      const load = React.useCallback(async () => {
+        try {
+          const response = await fetch(`${API}/story?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store', credentials: 'same-origin' });
+          const data = await response.json();
+          if (data?.ok === true) adopt(data.story);
+          else setError(data?.message ?? data?.error ?? '读取剧情失败');
+        } catch (cause) {
+          setError(String(cause?.message ?? cause));
+        }
+      }, [sessionId]);
+      React.useEffect(() => { void load(); }, [load]);
+
+      const run = (action, extra, message) => {
+        setPending(action);
+        setError(null);
+        void act(action, { sessionId, ...(extra ?? {}) }).then((result) => {
+          setPending(null);
+          if (result === null) {
+            setError(getSnapshot().error ?? '操作失败');
+            return;
+          }
+          if (result.story) adopt(result.story);
+          if (message) toast(typeof message === 'function' ? message(result) : message);
+        });
+      };
+
+      if (story === null) return h('div', { style: { fontSize: 12, color: COLORS.muted } }, error ?? '读取剧情中…');
+      const busy = pending !== null;
+      const section = (title, ...children) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8, borderTop: `1px solid ${COLORS.border}` } },
+        h('div', { style: { fontSize: 12, fontWeight: 600, color: COLORS.text } }, title), ...children);
+      const small = { ...buttonStyle('ghost'), fontSize: 12, padding: '2px 8px' };
+      const draftFor = (member) => ({
+        affection: member.state?.affection ?? 50,
+        trust: member.state?.trust ?? 50,
+        mood: member.state?.mood ?? '',
+        location: member.state?.location ?? '',
+        scene: member.state?.scene ?? '',
+        ...(drafts[member.id] ?? {}),
+      });
+      const setDraft = (id, key, value) => setDrafts((current) => ({ ...current, [id]: { ...(current[id] ?? {}), [key]: value } }));
+      const slider = (member, key, label) => {
+        const value = draftFor(member)[key];
+        return h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 } },
+          h('span', { style: { width: 30, color: COLORS.muted } }, label),
+          h('input', {
+            type: 'range', min: 0, max: 100, value, 'aria-label': `${member.name}的${label}`,
+            onChange: (event) => setDraft(member.id, key, Number(event.target.value)),
+            style: { flex: '1 1 auto' },
+          }),
+          h('span', { style: { width: 26, textAlign: 'right' } }, String(value)));
+      };
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+        story.ooc
+          ? h('div', { style: { padding: '8px 10px', borderRadius: 6, background: 'rgba(247,144,9,0.1)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 } },
+            h('span', null, story.ooc.rewriting ? `已请角色重写上一条回复（${story.ooc.reason}）。` : `上一条回复可能出戏：${story.ooc.reason}。`),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              story.ooc.rewriting ? null : h('button', { type: 'button', disabled: busy || !story.live, style: buttonStyle('primary'), onClick: () => run('rewriteOoc', null, '已请角色按人设重写') }, '按角色重写'),
+              h('button', { type: 'button', disabled: busy, style: small, onClick: () => run('dismissOoc') }, '忽略')))
+          : null,
+
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { flex: '1 1 auto', fontSize: 12, fontWeight: 600 } }, '前情提要'),
+            h('button', {
+              type: 'button', disabled: busy || !story.live, style: small,
+              title: story.config.storyKeeper ? `每 ${story.config.storyEvery} 轮自动整理一次` : '自动整理已关闭',
+              onClick: () => run('keepStory', null, (result) => `剧情已整理${result.memoriesAdded > 0 ? `，新记住 ${result.memoriesAdded} 件事` : ''}`),
+            }, pending === 'keepStory' ? '整理中…' : '现在整理')),
+          h('textarea', {
+            value: summary, rows: 3, maxLength: 2000, 'aria-label': '前情提要',
+            placeholder: story.config.storyKeeper ? `聊几轮后自动生成（每 ${story.config.storyEvery} 轮），也可以自己写` : '自己写一段前情提要',
+            onChange: (event) => setSummary(event.target.value),
+            style: { ...inputStyle(), fontSize: 12, resize: 'vertical' },
+          }),
+          summary !== (story.summary ?? '')
+            ? h('div', null, h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: () => run('setStory', { summary }, '前情提要已保存') }, '保存提要'))
+            : null),
+
+        ...story.members.map((member) => {
+          const draft = draftFor(member);
+          const dirty = drafts[member.id] !== undefined;
+          return section(`${member.name}${member.stateLabel ? ` · ${member.stateLabel}` : ''}`,
+            slider(member, 'affection', '好感'),
+            slider(member, 'trust', '信任'),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h('input', { value: draft.mood, placeholder: '心情', 'aria-label': `${member.name}的心情`, maxLength: 40, onChange: (event) => setDraft(member.id, 'mood', event.target.value), style: { ...inputStyle(), fontSize: 12 } }),
+              h('input', { value: draft.location, placeholder: '地点', 'aria-label': `${member.name}所在地点`, maxLength: 60, onChange: (event) => setDraft(member.id, 'location', event.target.value), style: { ...inputStyle(), fontSize: 12 } })),
+            member.situations.length > 0
+              ? h('select', {
+                value: draft.scene, 'aria-label': `${member.name}的情境`,
+                onChange: (event) => setDraft(member.id, 'scene', event.target.value),
+                style: { ...inputStyle(), fontSize: 12 },
+              }, h('option', { value: '' }, '情境：自动'), ...member.situations.map((title) => h('option', { key: title, value: title }, `情境：${title}`)))
+              : null,
+            dirty
+              ? h('div', null, h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: () => run('setStory', { states: { [member.id]: draft } }, `${member.name}的状态已保存`) }, '保存状态'))
+              : null,
+            h('div', { style: { fontSize: 11, color: COLORS.muted } }, member.memories.length > 0 ? `记得的事（${member.memories.length}）` : '还没有记忆；聊几轮会自动记住，也可以手动添加'),
+            ...member.memories.slice().reverse().slice(0, 30).map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 4, alignItems: 'flex-start', fontSize: 12 } },
+              h('span', { style: { flex: '1 1 auto' } }, `${item.pinned ? '📌 ' : ''}${item.text}`),
+              h('button', { type: 'button', disabled: busy, style: small, title: item.pinned ? '取消置顶' : '置顶：永远带上，不被淘汰', onClick: () => run('editMemory', { cardId: member.id, memoryId: item.id, pinned: !item.pinned }) }, item.pinned ? '取消置顶' : '置顶'),
+              h('button', { type: 'button', disabled: busy, style: small, title: '忘掉这件事', onClick: () => run('editMemory', { cardId: member.id, memoryId: item.id, remove: true }) }, '忘掉'))),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h('input', {
+                value: memoryText[member.id] ?? '', placeholder: '让角色记住一件事', 'aria-label': `让${member.name}记住`, maxLength: 300,
+                onChange: (event) => setMemoryText((current) => ({ ...current, [member.id]: event.target.value })),
+                style: { ...inputStyle(), fontSize: 12 },
+              }),
+              h('button', {
+                type: 'button', disabled: busy || !(memoryText[member.id] ?? '').trim(), style: buttonStyle(),
+                onClick: () => {
+                  run('addMemory', { cardId: member.id, text: memoryText[member.id] }, '记住了');
+                  setMemoryText((current) => ({ ...current, [member.id]: '' }));
+                },
+              }, '记住')));
+        }),
+
+        section('你在这段剧情里',
+          h('input', { value: user.name, placeholder: '名字（留空用全局设置）', 'aria-label': '此剧情中你的名字', maxLength: 40, onChange: (event) => setUser({ ...user, name: event.target.value }), style: { ...inputStyle(), fontSize: 12 } }),
+          h('textarea', { value: user.persona, rows: 2, placeholder: '这段剧情里你的身份（留空用全局设置）', 'aria-label': '此剧情中你的身份', maxLength: 2000, onChange: (event) => setUser({ ...user, persona: event.target.value }), style: { ...inputStyle(), fontSize: 12, resize: 'vertical' } }),
+          story.user.titles.length > 0
+            ? h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' } },
+              h('span', { style: { fontSize: 11, color: COLORS.muted } }, '剧情中获得：'),
+              ...story.user.titles.map((title) => h('button', {
+                key: title, type: 'button', disabled: busy, title: '点一下去掉这个头衔',
+                style: { ...small, border: `1px solid ${COLORS.border}`, borderRadius: 999 },
+                onClick: () => run('setStory', { user: { titles: story.user.titles.filter((other) => other !== title) } }),
+              }, `${title} ×`)))
+            : null,
+          user.name !== (story.user.name ?? '') || user.persona !== (story.user.persona ?? '')
+            ? h('div', null, h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: () => run('setStory', { user }, '已保存你在这段剧情里的身份') }, '保存身份'))
+            : null),
+
+        section('剧情线',
+          story.parent
+            ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
+              h('span', { style: { flex: '1 1 auto', color: COLORS.muted } }, `从上一条线第 ${story.forkedFrom?.replies ?? '?'} 轮分出${story.parent.summary ? `：${story.parent.summary}` : ''}`),
+              h('button', { type: 'button', style: small, onClick: () => openSession(story.parent.sessionId) }, '打开'))
+            : null,
+          ...story.children.map((child) => h('div', { key: child.sessionId, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
+            h('span', { style: { flex: '1 1 auto' } }, `分支（第 ${child.forkedAt ?? '?'} 轮）${child.summary ? `：${child.summary}` : ''}`),
+            h('button', { type: 'button', style: small, onClick: () => openSession(child.sessionId) }, '打开'))),
+          story.snapshots.length === 0
+            ? h('div', { style: { fontSize: 11, color: COLORS.faint } }, '每轮结束会留一个回溯点；从回溯点分支会开一个新对话，剧情状态回到那时。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 160, overflowY: 'auto' } },
+              ...story.snapshots.slice(0, 20).map((point) => h('div', { key: point.seq, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
+                h('span', { style: { flex: '1 1 auto', color: COLORS.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `第 ${point.replies} 轮${point.summary ? ` · ${point.summary}` : ''}`),
+                h('button', {
+                  type: 'button', disabled: busy, style: small, title: '开一个新对话，从这一轮之后重新演',
+                  onClick: () => run('branchStory', { atSeq: point.seq }, (result) => {
+                    if (result.branchSessionId) setTimeout(() => openSession(result.branchSessionId), 0);
+                    return '已分支：新对话从这一轮接着演';
+                  }),
+                }, '从这里分支'))))),
+
+        error !== null ? errorBox(error) : null);
     }
 
     // ---------------------------------------------------------------------
@@ -519,6 +750,7 @@ window.__ModuleLoader__.load({
       const cards = Array.isArray(data?.cards) ? data.cards : [];
       const busy = state.busy !== null || pending;
       const memberIds = members.map((member) => member.id);
+      const storyTab = hasConversation && state.quickTab === 'story';
 
       /** Write the member list for the chosen scope. */
       const apply = (ids, mode, message) => {
@@ -595,7 +827,7 @@ window.__ModuleLoader__.load({
           position: 'absolute',
           left: 24,
           bottom: 110,
-          width: 350,
+          width: storyTab ? 400 : 350,
           maxWidth: 'calc(100vw - 48px)',
           maxHeight: '70vh',
           overflowY: 'auto',
@@ -612,7 +844,11 @@ window.__ModuleLoader__.load({
         },
       },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-        h('span', { style: { flex: '1 1 auto', fontSize: 13, fontWeight: 600 } }, '人格'),
+        hasConversation
+          ? h('div', { style: { flex: '1 1 auto', display: 'flex', gap: 4 } },
+            h('button', { type: 'button', style: { ...buttonStyle(storyTab ? 'ghost' : 'primary'), fontSize: 12 }, onClick: () => patch({ quickTab: 'mount' }) }, '挂载'),
+            h('button', { type: 'button', style: { ...buttonStyle(storyTab ? 'primary' : 'ghost'), fontSize: 12 }, onClick: () => patch({ quickTab: 'story' }) }, '剧情'))
+          : h('span', { style: { flex: '1 1 auto', fontSize: 13, fontWeight: 600 } }, '人格'),
         h('button', {
           type: 'button',
           style: { ...buttonStyle('ghost'), fontSize: 16, padding: '0 8px' },
@@ -620,6 +856,12 @@ window.__ModuleLoader__.load({
           'aria-label': '关闭',
         }, '×')),
 
+      storyTab
+        ? ((conversation?.members ?? []).length === 0
+          ? h('div', { style: { fontSize: 12, color: COLORS.muted } }, '这个对话没有挂载人格，挂载后才有剧情状态。')
+          : h(StoryTab, { key: conversation.sessionId, sessionId: conversation.sessionId }))
+        : null,
+      storyTab ? null : h(React.Fragment, null,
       hasConversation
         ? h('div', { style: { display: 'flex', gap: 6 } }, scopeButton('session', '仅此对话'), scopeButton('global', '全局（所有对话）'))
         : null,
@@ -709,7 +951,7 @@ window.__ModuleLoader__.load({
         }),
         h('button', { type: 'button', disabled: busy, style: buttonStyle('primary'), onClick: mountByName }, '挂载')),
 
-      error !== null ? errorBox(error) : null,
+      error !== null ? errorBox(error) : null),
 
       h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
         h('button', {
@@ -1257,6 +1499,11 @@ window.__ModuleLoader__.load({
             userName: String(configValue.userName ?? ''),
             userPersona: String(configValue.userPersona ?? ''),
             loreScanDepth: Number.isFinite(Number(configValue.loreScanDepth)) ? Number(configValue.loreScanDepth) : 3,
+            memory: configValue.memory !== false,
+            storyKeeper: configValue.storyKeeper !== false,
+            storyEvery: Number.isFinite(Number(configValue.storyEvery)) ? Number(configValue.storyEvery) : 3,
+            oocMode: ['off', 'mark', 'auto'].includes(configValue.oocMode) ? configValue.oocMode : 'mark',
+            growth: configValue.growth !== false,
           },
         }).then((result) => {
           if (result !== null) {
@@ -1551,6 +1798,45 @@ window.__ModuleLoader__.load({
                     style: { ...inputStyle(), width: 90 },
                   }),
                   h('span', { style: { font, fontSize: 12, color: COLORS.faint } }, '轮'))),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '剧情'),
+                h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+                  '每隔几轮，当前模型在后台读一遍最近的对话，更新前情提要、好感/信任/心情/地点，并让角色记住关于你的事。输入框旁的人格状态片会显示这些状态，点开「剧情」可以手动改。'),
+                h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: configValue.storyKeeper !== false,
+                    onChange: (event) => setConfigDraft({ ...configValue, storyKeeper: event.target.checked }),
+                  }),
+                  '自动整理剧情，每',
+                  h('input', {
+                    type: 'number', min: 1, max: 20, step: 1,
+                    value: configValue.storyEvery ?? 3,
+                    'aria-label': '每几轮整理一次',
+                    onChange: (event) => setConfigDraft({ ...configValue, storyEvery: Number(event.target.value) }),
+                    style: { ...inputStyle(), width: 64 },
+                  }),
+                  '轮一次（每次多一次模型调用）'),
+                h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: configValue.memory !== false,
+                    onChange: (event) => setConfigDraft({ ...configValue, memory: event.target.checked }),
+                  }),
+                  '角色记忆：跨对话记住关于你的事（按角色保存，可在「剧情」里置顶或忘掉）'),
+                h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                  '出戏检测',
+                  h('select', {
+                    value: configValue.oocMode ?? 'mark',
+                    'aria-label': '出戏检测',
+                    onChange: (event) => setConfigDraft({ ...configValue, oocMode: event.target.value }),
+                    style: { ...inputStyle(), width: 'auto' },
+                  },
+                  h('option', { value: 'mark' }, '标记，由我决定是否重写'),
+                  h('option', { value: 'auto' }, '自动让角色重写一次'),
+                  h('option', { value: 'off' }, '关闭'))),
+                h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
+                  '出戏检测在每轮结束时本地检查（自称 AI、助手腔、文档格式、替你说话），不额外调用模型。重写是追加一条新回复，出戏的那条仍留在记录里；想彻底替换，用回复下方的「分支」。')),
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '注入预算'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -2327,6 +2613,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'layout'],
       apply(ctx) {
         layoutApi = ctx.get('layout') ?? null;
+        clientCtx = ctx;
 
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',

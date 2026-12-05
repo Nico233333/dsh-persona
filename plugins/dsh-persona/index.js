@@ -17,7 +17,12 @@
 import { PersonaStore } from './lib/store.js';
 import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
+import {
+  StoryStore, activeSituation, affectionLabel, conditionVars, detectOoc, evalCondition,
+  parseConditions, parseSituations, rewriteInstruction,
+} from './lib/story.js';
 import { readFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 
 const ROUTE_PREFIX = '/api/dsh/persona';
 const ACTION_HEADER = 'x-dsh-persona-action';
@@ -149,6 +154,217 @@ export function conversationContext(agent, pending, depth, extra = {}) {
   if (typeof pending === 'string' && pending.trim().length > 0) parts.push(pending.trim());
   const recentText = parts.join('\n').slice(-12000);
   return { recentText: recentText.length > 0 ? recentText : undefined, firstTurn, replies, latestUserText };
+}
+
+/**
+ * Every event of a conversation, inherited fork prefix included when the
+ * session exposes it.
+ * @param {any} agent
+ * @returns {any[]}
+ */
+function sessionEvents(agent) {
+  const session = agent?.session;
+  try {
+    if (typeof session?.snapshotEvents === 'function') {
+      const all = session.snapshotEvents();
+      if (Array.isArray(all)) return all;
+    }
+  } catch {
+    /* fall back to the session's own events */
+  }
+  try {
+    const own = session?.ownEvents?.();
+    return Array.isArray(own) ? own : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * What a finished turn left behind: the last event seq (a branch point), the
+ * number of character replies, user-message ids (to recognise native forks)
+ * and the latest reply.
+ * @param {any} agent
+ */
+export function turnFacts(agent) {
+  const events = sessionEvents(agent);
+  let replies = 0;
+  const anchors = [];
+  let lastReply = null;
+  for (const event of events) {
+    if (event?.type === 'assistant/message') {
+      const text = messageText(event.data?.message);
+      if (text.length > 0) {
+        replies += 1;
+        lastReply = { text, id: typeof event.data?.message?.id === 'string' ? event.data.message.id : null };
+      }
+    } else if (event?.type === 'user/message' && anchors.length < 60 && typeof event.data?.id === 'string') {
+      anchors.push(event.data.id);
+    }
+  }
+  const last = events.at(-1);
+  const seq = Number.isInteger(last?.seq) ? last.seq : events.length - 1;
+  return { seq, replies, anchors, lastReply, events };
+}
+
+/**
+ * The recent exchange as plain lines for the story keeper.
+ * @param {any[]} events
+ * @param {number} limit messages to keep.
+ * @returns {string}
+ */
+function transcriptText(events, limit = 24) {
+  const lines = [];
+  for (const event of events) {
+    if (event?.type === 'user/message') {
+      const text = messageText(event.data);
+      if (text.length > 0 && !text.startsWith('【人格插件')) lines.push(`【用户】${text.slice(0, 800)}`);
+    } else if (event?.type === 'assistant/message') {
+      const text = messageText(event.data?.message);
+      if (text.length > 0) lines.push(`【角色】${text.slice(0, 1200)}`);
+    }
+  }
+  return lines.slice(-limit).join('\n').slice(-16000);
+}
+
+/** A user-role message the plugin steers into a conversation. */
+function pluginMessage(text) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({ kind: 'dsh-persona' }),
+  });
+}
+
+/**
+ * Story-derived render options for one conversation: plot summary, each
+ * member's state, memories, situation and conditional rules, and who the user
+ * is in this story.
+ * @param {{ store: PersonaStore, stories: StoryStore }} deps
+ * @param {string|undefined} sessionId
+ * @param {Record<string, any>[]} cards mounted members.
+ * @param {string|undefined} recentText latest exchange (situation keywords).
+ */
+export function storyOptions(deps, sessionId, cards, recentText) {
+  const { store, stories } = deps;
+  const config = store.config();
+  const story = typeof sessionId === 'string' && stories.has(sessionId) ? stories.get(sessionId) : null;
+  const perCard = {};
+  for (const card of cards) {
+    const recorded = story?.states?.[card.id] ?? null;
+    const state = recorded ?? { affection: 50, trust: 50, mood: '', location: '', scene: '', vars: {} };
+    const vars = conditionVars(state, { turns: story?.replies ?? 0, titles: story?.user?.titles ?? [] });
+    const situation = activeSituation(parseSituations(card.sections?.situations), vars, recentText);
+    const conditions = parseConditions(card.sections?.conditions)
+      .filter((rule) => evalCondition(rule.when, vars))
+      .map((rule) => rule.text);
+    perCard[card.id] = {
+      state: recorded === null ? null : { ...recorded, affectionLabel: affectionLabel(recorded.affection) },
+      memories: config.memory ? stories.visibleMemories(card.id, story).map((item) => item.text) : [],
+      situation: situation === null ? null : { title: situation.title, content: situation.content },
+      conditions,
+    };
+  }
+  // Who the user is: this story's own identity, else what this character
+  // knows the user as, else the global persona.
+  const cardUser = cards.length > 0 ? stories.cardUser(cards[0].id) : { name: '', persona: '' };
+  const userName = story?.user?.name || cardUser.name || config.userName;
+  const userPersona = story?.user?.persona || cardUser.persona || config.userPersona;
+  return {
+    story: { summary: story?.summary ?? '', perCard },
+    userName,
+    userPersona,
+    userTitles: story?.user?.titles ?? [],
+  };
+}
+
+/**
+ * Ask the default model to bring the story up to date from the recent
+ * exchange: plot summary, each member's state, new memories and titles the
+ * user earned. One small JSON call every few replies.
+ * @param {{ ctx: any, store: PersonaStore, stories: StoryStore }} deps
+ * @param {string} sessionId
+ * @param {Record<string, any>[]} cards mounted members.
+ * @param {any[]} events conversation events.
+ * @param {number} replies character replies so far.
+ * @returns {Promise<{ ok: boolean, message?: string, memories?: number }>}
+ */
+export async function keepStory(deps, sessionId, cards, events, replies) {
+  const { ctx, store, stories } = deps;
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型，无法整理剧情' };
+  }
+  const transcript = transcriptText(events);
+  if (transcript.length === 0) return { ok: false, message: '这个对话还没有内容' };
+  const config = store.config();
+  const story = stories.get(sessionId);
+  const userName = story.user.name || stories.cardUser(cards[0]?.id).name || config.userName || '用户';
+  const roster = cards.map((card) => {
+    const state = story.states[card.id];
+    const situations = parseSituations(card.sections?.situations).map((entry) => entry.title);
+    const known = stories.memories(card.id).slice(-20).map((item) => `  - ${item.text}`).join('\n');
+    return [
+      `### ${card.name}`,
+      `性格：${String(card.sections?.personality ?? card.description ?? '').slice(0, 300)}`,
+      `当前状态：${state === undefined ? '（尚未记录，好感与信任默认 50）' : JSON.stringify({ affection: state.affection, trust: state.trust, mood: state.mood, location: state.location, scene: state.scene, vars: state.vars })}`,
+      situations.length > 0 ? `可选情境：${situations.join('、')}` : '',
+      known.length > 0 ? `已经记得的事：\n${known}` : '',
+    ].filter((line) => line.length > 0).join('\n');
+  }).join('\n\n');
+  const system = [
+    '你是角色扮演的剧情记录员。根据最近的对话，更新剧情状态，严格输出 JSON：',
+    '{"summary":"前情提要：合并旧提要与新进展，第三人称，最多400字","characters":{"角色名":{"affection":0-100,"trust":0-100,"mood":"一个词","location":"所在地点","scene":"可选情境之一，或空字符串","vars":{"自定义状态":"值"},"memories":["这个角色从最近对话里新记住的、关于用户或两人关系的具体事实，每条一句，最多3条，已经记得的不要重复"]}},"userTitles":["用户在剧情中新获得的身份或头衔，没有就空数组"]}',
+    `用户的名字是「${userName}」。好感与信任按剧情逐步变化，单次一般不超过 ±10；没有变化就保持原值。只依据对话内容，不要编造。只输出 JSON。`,
+  ].join('\n');
+  const prompt = [
+    `=== 角色 ===\n${roster}`,
+    `=== 旧的前情提要 ===\n${story.summary || '（无）'}`,
+    `=== 最近的对话 ===\n${transcript}`,
+    '=== 输出 ===\n只输出 JSON。',
+  ].join('\n\n');
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, prompt, 2048);
+  } catch (error) {
+    return { ok: false, message: `AI 调用失败：${String(error?.message ?? error)}` };
+  }
+  const parsed = parseJsonLoose(reply);
+  if (parsed === null) return { ok: false, message: 'AI 没有返回可解析的剧情状态' };
+  const byName = new Map();
+  for (const card of cards) {
+    byName.set(card.name, card);
+    const short = String(card.name).split(/[（(]/u)[0].trim();
+    if (short.length > 0 && !byName.has(short)) byName.set(short, card);
+  }
+  const states = {};
+  let memories = 0;
+  const characters = parsed.characters !== null && typeof parsed.characters === 'object' ? parsed.characters : {};
+  for (const [name, entry] of Object.entries(characters)) {
+    const card = byName.get(name) ?? byName.get(String(name).split(/[（(]/u)[0].trim()) ?? (cards.length === 1 ? cards[0] : undefined);
+    if (card === undefined || entry === null || typeof entry !== 'object') continue;
+    states[card.id] = {
+      affection: entry.affection,
+      trust: entry.trust,
+      mood: entry.mood,
+      location: entry.location,
+      scene: typeof entry.scene === 'string' ? entry.scene : undefined,
+      vars: entry.vars !== null && typeof entry.vars === 'object' ? entry.vars : {},
+    };
+    if (config.memory && Array.isArray(entry.memories)) {
+      memories += stories.addMemories(card.id, entry.memories.map(String).slice(0, 3), { sessionId, replies });
+    }
+  }
+  stories.applyKeeper(sessionId, {
+    summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
+    states,
+    userTitles: Array.isArray(parsed.userTitles) ? parsed.userTitles.map(String).slice(0, 4) : [],
+    keptAt: replies,
+  });
+  return { ok: true, memories };
 }
 
 /**
@@ -307,7 +523,7 @@ function buildState(deps, sessionId) {
       members: state.members.map((id) => byId.get(id)).filter(Boolean).map(memberSummary),
       groupMode: state.groupMode,
     },
-    conversation: conversationMount(store, byId, sessionId),
+    conversation: conversationStory(deps, conversationMount(store, byId, sessionId)),
     config: store.config(),
     recent: store.readAudit(20),
     cards: cards.map((card) => cardSummary(card, stats)),
@@ -337,6 +553,29 @@ function conversationMount(store, byId, sessionId) {
     muted: own !== undefined && effective === null,
     members: (effective?.personaIds ?? []).map((id) => byId.get(id)).filter(Boolean).map(memberSummary),
     groupMode: effective?.groupMode ?? 'natural',
+  };
+}
+
+/**
+ * Add the compact story facts the composer chip shows: the first member's
+ * affection, mood and place, and whether the last reply broke character.
+ * @param {{ stories?: StoryStore }} deps
+ * @param {ReturnType<typeof conversationMount>} conversation
+ */
+function conversationStory(deps, conversation) {
+  if (conversation === null || deps.stories === undefined || !deps.stories.has(conversation.sessionId)) return conversation;
+  const story = deps.stories.get(conversation.sessionId);
+  const first = conversation.members[0];
+  const state = first === undefined ? undefined : story.states[first.id];
+  return {
+    ...conversation,
+    story: {
+      affection: state?.affection ?? null,
+      trust: state?.trust ?? null,
+      mood: state?.mood ?? '',
+      location: state?.location ?? '',
+      ooc: story.ooc === null ? null : { reason: story.ooc.reason, rewriting: story.ooc.rewriting === true },
+    },
   };
 }
 
@@ -1190,6 +1429,68 @@ async function applyAction(deps, body) {
       }
       break;
     }
+    case 'setStory': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      deps.stories.update(sessionId, (story) => {
+        if (typeof body.summary === 'string') story.summary = body.summary;
+        if (body.states !== null && typeof body.states === 'object') {
+          for (const [id, patch] of Object.entries(body.states)) {
+            if (!isSafeCardId(id) || patch === null || typeof patch !== 'object') continue;
+            story.states[id] = { ...(story.states[id] ?? {}), ...patch };
+          }
+        }
+        if (body.user !== null && typeof body.user === 'object') story.user = { ...story.user, ...body.user };
+      });
+      resultExtra = { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'keepStory': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      const kept = await deps.storyRuntime.keep(sessionId);
+      if (kept.ok !== true) return { ok: false, error: 'keep-failed', message: kept.message ?? '整理失败' };
+      resultExtra = { story: deps.storyRuntime.view(sessionId), memoriesAdded: kept.memories ?? 0 };
+      break;
+    }
+    case 'addMemory': {
+      if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (text.length === 0) return { ok: false, error: 'empty-memory', message: '记忆内容不能为空' };
+      deps.stories.addMemories(cardId, [text], { sessionId, pinned: body.pinned === true });
+      resultExtra = sessionId === undefined ? { memories: deps.stories.memories(cardId) } : { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'editMemory': {
+      if (cardId === undefined) return { ok: false, error: 'card-id-required' };
+      const memoryId = typeof body.memoryId === 'string' ? body.memoryId : '';
+      try {
+        deps.stories.editMemory(cardId, memoryId, body.remove === true ? null : { text: body.text, pinned: body.pinned });
+      } catch (error) {
+        return { ok: false, error: 'memory-not-found', message: String(error?.message ?? error) };
+      }
+      resultExtra = sessionId === undefined ? { memories: deps.stories.memories(cardId) } : { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'rewriteOoc': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      const rewritten = deps.storyRuntime.rewrite(sessionId);
+      if (rewritten.ok !== true) return { ok: false, error: 'rewrite-failed', message: rewritten.message };
+      resultExtra = { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'dismissOoc': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      deps.stories.update(sessionId, (story) => { story.ooc = null; });
+      resultExtra = { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
+    case 'branchStory': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      const atSeq = Number.isInteger(body.atSeq) && body.atSeq >= 0 ? body.atSeq : undefined;
+      const branched = await deps.storyRuntime.branch(sessionId, atSeq);
+      if (branched.ok !== true) return { ok: false, error: 'branch-failed', message: branched.message };
+      resultExtra = { branchSessionId: branched.childId, story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
     case 'createFromIdea': {
       const created = await aiCreateFromIdea(deps.ctx, store, body.idea);
       if (created.ok !== true) return { ok: false, error: 'create-failed', message: created.message ?? '捏人失败' };
@@ -1242,6 +1543,7 @@ async function applyAction(deps, body) {
       for (const id of ids) {
         if (!store.hasPersona(id)) continue;
         store.deleteCard(id);
+        deps.stories?.forgetCard(id);
         deleted += 1;
       }
       resultExtra = { deleted };
@@ -1344,6 +1646,7 @@ async function applyAction(deps, body) {
     case 'deleteCard': {
       if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
       store.deleteCard(cardId);
+      deps.stories?.forgetCard(cardId);
       break;
     }
     case 'importCards': {
@@ -1555,6 +1858,24 @@ async function handleRequest(deps, req, res) {
       sendJson(res, 200, buildState(deps, sessionId));
       return;
     }
+    if (rest === '/story' || rest === '/story/') {
+      const sessionId = url.searchParams.get('sessionId') ?? '';
+      if (!isSafeSessionId(sessionId)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-session-id' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, story: deps.storyRuntime.view(sessionId) });
+      return;
+    }
+    if (rest === '/memories' || rest === '/memories/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, memories: deps.stories.memories(id) });
+      return;
+    }
     if (rest === '/prompt' || rest === '/prompt/') {
       const sessionId = url.searchParams.get('sessionId') ?? undefined;
       const effective = deps.store.effective(sessionId);
@@ -1567,7 +1888,7 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 200, { ok: true, text: '', effective: null });
         return;
       }
-      const options = renderOptionsFor(cards[0], deps.store.config());
+      const options = renderOptionsFor(cards[0], deps.store.config(), deps.stories === undefined ? {} : storyOptions(deps, sessionId, cards));
       const text = cards.length > 1
         ? renderGroup(cards, { ...options, groupMode: effective.groupMode })
         : renderPersona(cards[0], options);
@@ -1920,6 +2241,7 @@ function renderSaveDraft(result) {
  */
 export function apply(ctx) {
   const store = new PersonaStore();
+  const stories = new StoryStore(store.root);
   const logger = ctx.logger ?? console;
   /** @type {Set<string>} sessionId:personaId pairs whose `once` examples were already injected */
   const examplesSeen = new Set();
@@ -1955,6 +2277,7 @@ export function apply(ctx) {
       userText: conversation.recentText,
       firstTurn: conversation.firstTurn,
       greetingSeed: sessionId,
+      ...storyOptions({ store, stories }, sessionId, cards, conversation.recentText),
     });
     if (!group) return renderPersona(card, options);
     return renderGroup(cards, {
@@ -1964,6 +2287,197 @@ export function apply(ctx) {
       latestUserText: conversation.latestUserText,
     });
   }
+
+
+  /** @type {Set<string>} conversations whose story keeper is running */
+  const keeping = new Set();
+  /** @type {Map<string, string>} last reply id checked for OOC, per conversation */
+  const oocChecked = new Map();
+  /** @type {Set<string>} conversation:turn pairs already auto-rewritten once */
+  const autoRewritten = new Set();
+
+  /** @param {string} sessionId @returns {Record<string, any>[]} mounted cards. */
+  function mountedCards(sessionId) {
+    const effective = store.effective(sessionId);
+    if (effective === null) return [];
+    return effective.personaIds.map((id) => store.getCard(id)).filter((card) => card !== null);
+  }
+
+  /** @param {string} sessionId */
+  function liveAgent(sessionId) {
+    try {
+      return ctx.get('agents')?.get?.(sessionId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  const storyRuntime = {
+    /** Bring the story up to date now (manual button or every few replies). */
+    async keep(sessionId) {
+      const agent = liveAgent(sessionId);
+      if (agent === null) return { ok: false, message: '先打开这个对话，再整理剧情' };
+      const cards = mountedCards(sessionId);
+      if (cards.length === 0) return { ok: false, message: '这个对话没有挂载人格' };
+      if (keeping.has(sessionId)) return { ok: false, message: '正在整理中，稍等' };
+      keeping.add(sessionId);
+      try {
+        const facts = turnFacts(agent);
+        return await keepStory({ ctx, store, stories }, sessionId, cards, facts.events, facts.replies);
+      } finally {
+        keeping.delete(sessionId);
+      }
+    },
+
+    /** A turn ended: snapshot the story and keep it every few replies. */
+    onIdle(agent) {
+      const sessionId = agent?.id;
+      if (typeof sessionId !== 'string' || !isSafeSessionId(sessionId)) return;
+      const cards = mountedCards(sessionId);
+      if (cards.length === 0) return;
+      const facts = turnFacts(agent);
+      if (facts.replies === 0) return;
+      const story = stories.recordTurn(sessionId, facts);
+      const config = store.config();
+      if (config.storyKeeper && facts.replies - story.keptAt >= config.storyEvery && !keeping.has(sessionId)) {
+        void storyRuntime.keep(sessionId).then((result) => {
+          if (result.ok !== true) logger.debug?.(`dsh-persona: story keeper skipped: ${result.message}`);
+        }).catch((error) => {
+          logger.warn?.(`dsh-persona: story keeper failed: ${String(error?.message ?? error)}`);
+        });
+      }
+    },
+
+    /**
+     * The turn is about to close: check the latest reply for breaking
+     * character. 「标记」 flags it for the one-click rewrite; 「自动」 also steers
+     * one rewrite request into this turn.
+     */
+    checkOoc(agent, turn) {
+      const sessionId = agent?.id;
+      if (typeof sessionId !== 'string' || !isSafeSessionId(sessionId)) return;
+      const config = store.config();
+      if (config.oocMode === 'off') return;
+      const cards = mountedCards(sessionId);
+      if (cards.length === 0) return;
+      const facts = turnFacts(agent);
+      const reply = facts.lastReply;
+      if (reply === null) return;
+      const replyKey = reply.id ?? `${facts.replies}:${reply.text.length}`;
+      if (oocChecked.get(sessionId) === replyKey) return;
+      oocChecked.set(sessionId, replyKey);
+      const user = storyOptions({ store, stories }, sessionId, cards).userName;
+      const reason = detectOoc(reply.text, { userName: user });
+      if (reason === null) {
+        if (stories.has(sessionId) && stories.get(sessionId).ooc !== null) stories.update(sessionId, (story) => { story.ooc = null; });
+        return;
+      }
+      const turnKey = `${sessionId}:${String(turn)}`;
+      const auto = config.oocMode === 'auto' && !autoRewritten.has(turnKey) && typeof agent.steer === 'function';
+      stories.update(sessionId, (story) => {
+        story.ooc = { reason, at: new Date().toISOString(), replies: facts.replies, messageId: reply.id, rewriting: auto };
+      });
+      if (auto) {
+        autoRewritten.add(turnKey);
+        if (autoRewritten.size > 500) autoRewritten.clear();
+        agent.steer(pluginMessage(rewriteInstruction(cards.map((card) => card.name), reason)));
+      }
+    },
+
+    /** One-click rewrite of a flagged reply. */
+    rewrite(sessionId) {
+      const agent = liveAgent(sessionId);
+      if (agent === null || typeof agent.steer !== 'function') return { ok: false, message: '先打开这个对话，再重写' };
+      const cards = mountedCards(sessionId);
+      if (cards.length === 0) return { ok: false, message: '这个对话没有挂载人格' };
+      const story = stories.has(sessionId) ? stories.get(sessionId) : null;
+      agent.steer(pluginMessage(rewriteInstruction(cards.map((card) => card.name), story?.ooc?.reason ?? '偏离人设')));
+      if (story !== null) stories.update(sessionId, (next) => { next.ooc = next.ooc === null ? null : { ...next.ooc, rewriting: true }; });
+      return { ok: true };
+    },
+
+    /**
+     * Branch the conversation at a snapshot through the host's fork, carrying
+     * the story (and the conversation's own mount) into the new branch.
+     */
+    async branch(sessionId, atSeq) {
+      const controller = ctx.get('sessionController');
+      if (controller === undefined || controller === null || typeof controller.fork !== 'function') {
+        return { ok: false, message: '当前环境不支持由插件分支；请用回复下方的「分支」按钮，剧情状态会自动跟过去' };
+      }
+      let childId;
+      try {
+        const result = await controller.fork({ sessionId, ...(atSeq === undefined ? {} : { atSeq }) });
+        childId = result?.sessionId;
+      } catch (error) {
+        return { ok: false, message: `分支失败：${String(error?.message ?? error)}` };
+      }
+      if (!isSafeSessionId(childId)) return { ok: false, message: '分支失败：没有拿到新对话' };
+      storyRuntime.adopt(sessionId, childId, atSeq);
+      return { ok: true, childId };
+    },
+
+    /** Carry a parent's story and own mount into a branch. */
+    adopt(parentId, childId, atSeq) {
+      stories.branch(parentId, childId, atSeq);
+      const own = store.sessionMounts()[parentId];
+      if (own !== undefined && store.sessionMounts()[childId] === undefined) {
+        try { store.setSessionMembers(childId, own.members, own.groupMode); } catch { /* mount copy is best-effort */ }
+      }
+      stories.prune();
+    },
+
+    /**
+     * A natively forked conversation (the 「分支」 button under a reply)
+     * appeared: find its parent by shared message ids and inherit the story
+     * as it was at the branch point.
+     */
+    onCreated(agent) {
+      const sessionId = agent?.id;
+      const session = agent?.session;
+      if (!isSafeSessionId(sessionId) || stories.has(sessionId)) return;
+      if (!(Number(session?.inheritedEventCount) > 0)) return;
+      const facts = turnFacts(agent);
+      const parent = stories.findParentByAnchors(facts.anchors, sessionId);
+      if (parent !== null) storyRuntime.adopt(parent, sessionId, facts.seq);
+    },
+
+    /** Everything the story panel shows for one conversation. */
+    view(sessionId) {
+      const config = store.config();
+      const story = stories.get(sessionId);
+      const cards = mountedCards(sessionId);
+      const head = (text) => String(text ?? '').replace(/\s+/g, ' ').slice(0, 60);
+      const all = stories.list();
+      const parent = story.parentSessionId === null ? null : all.find((entry) => entry.sessionId === story.parentSessionId) ?? { sessionId: story.parentSessionId, summary: '' };
+      const children = all.filter((entry) => entry.parentSessionId === sessionId);
+      return {
+        sessionId,
+        live: liveAgent(sessionId) !== null,
+        keeping: keeping.has(sessionId),
+        summary: story.summary,
+        replies: story.replies,
+        keptAt: story.keptAt,
+        user: story.user,
+        ooc: story.ooc,
+        forkedFrom: story.forkedFrom,
+        members: cards.map((card) => ({
+          id: card.id,
+          name: card.name,
+          avatar: card.avatar ?? '',
+          state: story.states[card.id] ?? null,
+          stateLabel: story.states[card.id] ? affectionLabel(story.states[card.id].affection) : null,
+          memories: stories.visibleMemories(card.id, story, 80),
+          proposals: stories.proposals(card.id).filter((item) => item.status === 'pending'),
+          situations: parseSituations(card.sections?.situations).map((entry) => entry.title),
+        })),
+        snapshots: story.snapshots.map((entry) => ({ seq: entry.seq, replies: entry.replies, at: entry.at, summary: head(entry.summary) })).reverse(),
+        parent: parent === null ? null : { sessionId: parent.sessionId, summary: head(parent.summary) },
+        children: children.map((entry) => ({ sessionId: entry.sessionId, summary: head(entry.summary), forkedAt: entry.forkedFrom?.replies ?? null, updatedAt: entry.updatedAt })),
+        config: { memory: config.memory, storyKeeper: config.storyKeeper, storyEvery: config.storyEvery, oocMode: config.oocMode, growth: config.growth },
+      };
+    },
+  };
 
   /**
    * Whether one agent receives the mounted persona: main sessions always do;
@@ -2021,10 +2535,29 @@ export function apply(ctx) {
           }
           return next();
         });
+        // Story upkeep runs off the turn boundaries; neither listener can
+        // block or fail a turn.
+        const statusDispose = agent.ctx.on('agent/status', (payload) => {
+          if (payload?.status !== 'idle') return;
+          try {
+            storyRuntime.onIdle(agent);
+          } catch (error) {
+            logger.warn?.(`dsh-persona: story snapshot failed: ${String(error?.message ?? error)}`);
+          }
+        });
+        const stoppingDispose = agent.ctx.on('agent/turn-stopping', (payload) => {
+          try {
+            storyRuntime.checkOoc(agent, payload?.turn);
+          } catch (error) {
+            logger.warn?.(`dsh-persona: OOC check failed: ${String(error?.message ?? error)}`);
+          }
+        });
         return () => {
           try { sectionDispose(); } catch { /* already disposed */ }
           try { inboxDispose(); } catch { /* already disposed */ }
           try { preStepDispose(); } catch { /* already disposed */ }
+          try { statusDispose(); } catch { /* already disposed */ }
+          try { stoppingDispose(); } catch { /* already disposed */ }
         };
       }, 'dsh-persona: persona prompt section');
       agentDisposers.set(agent.id, dispose);
@@ -2066,6 +2599,11 @@ export function apply(ctx) {
   // function, so a switch takes effect at the next assembly without a restart.
   ctx.on('agent/created', (payload) => {
     attachAgent(payload?.agent);
+    try {
+      storyRuntime.onCreated(payload?.agent);
+    } catch (error) {
+      logger.warn?.(`dsh-persona: could not link a branch: ${String(error?.message ?? error)}`);
+    }
   });
 
   // A profile reload or plugin HMR re-mounts apply() beside live agents; attach
@@ -2114,6 +2652,8 @@ export function apply(ctx) {
               handleRequest({
                 ctx,
                 store,
+                stories,
+                storyRuntime,
                 logger,
                 isAttached: (id) => agentDisposers.has(id),
                 userText: (id) => lastUserText.get(id),

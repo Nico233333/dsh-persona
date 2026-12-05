@@ -10,6 +10,23 @@ All notable changes to **dsh-persona**. The format follows
 - **One-sentence character creation (一句话捏人)**: describe a character in
   one line; the default model writes a full draft (sections, 2–3 greetings,
   example dialogue, lore) that opens in the editor for review.
+- **Living story state** (`lib/story.js`, `stories/`, `memories/`):
+  - **Relationship & state panel**: per-character affection, trust, mood,
+    location (and custom vars), shown on the composer chip and editable in
+    the quick panel's new 「剧情」 tab; injected so tone follows the state.
+  - **Plot summary (前情提要)**: every `storyEvery` replies (default 3) the
+    default model updates the summary, states, memories and the titles the
+    user earned, in one background JSON call; also on demand.
+  - **Character memory**: per-character memories across conversations;
+    pin, forget or add by hand.
+  - **Out-of-character detection**: a local check at `agent/turn-stopping`
+    (AI self-reference, assistant tone, document formatting, speaking for the
+    user). `mark` flags it for a one-click rewrite; `auto` steers one rewrite
+    per turn. The flagged reply stays in the log (no plugin API removes it).
+  - **Branch & rewind**: a snapshot per turn; 「从这里分支」 forks through
+    `sessionController.fork` and restores the story as it was, hiding
+    memories learned later. Native forks are linked by shared message ids.
+  - **Your identity per conversation**: name and persona per story.
 
 ## [2.1.0] — unreleased
 
