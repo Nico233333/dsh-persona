@@ -91,11 +91,23 @@ let routeHandler = null;
 const tools = new Map();
 const hostScope = makeScope();
 const agentsList = [];
+// Fake model: tests set `llmReply` to answer `(system, prompt) => text`; null means no model.
+let llmReply = null;
+const llmCalls = [];
+const fakeLlm = {
+  async* stream(request) {
+    const prompt = request.messages?.[0]?.content?.[0]?.text ?? '';
+    llmCalls.push({ system: request.system, prompt, temperature: request.temperature });
+    yield { type: 'text-delta', text: String(llmReply(request.system, prompt) ?? '') };
+  },
+};
 const hostCtx = {
   ...hostScope,
   logger: { warn: (...args) => console.warn('[host]', ...args), info() {}, debug() {} },
   get(name) {
     if (name === 'agents') return { list: () => agentsList, get: (id) => agentsList.find((agent) => agent.id === id) };
+    if (name === 'llm') return llmReply === null ? undefined : fakeLlm;
+    if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-1' }) };
     return undefined;
   },
   inject(names, fn) {
@@ -231,6 +243,31 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
 }
 
 
+// One-sentence character creation → a reviewable draft with greetings.
+{
+  llmReply = () => JSON.stringify({
+    name: '可可', description: '猫娘咖啡店店长', tags: ['猫娘', '咖啡'],
+    identity: '{{char}} 经营一家小咖啡店。', personality: '嘴硬心软。', style: '句尾带“喵”。',
+    scenario: '雨天，{{user}} 走进店里。', boundaries: '不谈前任。',
+    examples: '{{user}}: 一杯拿铁\n{{char}}: 哼，等着喵。',
+    greetings: ['欢迎光临……才不是在等你喵。', '又下雨了，进来躲躲吧。'],
+    reminder: '保持嘴硬。', lore: [{ title: '猫爪咖啡', keys: ['咖啡店'], content: '开在巷尾。' }],
+  });
+  const empty = await action({ action: 'createFromIdea', idea: '  ' });
+  check('createFromIdea rejects an empty idea', empty.ok === false);
+  const created = await action({ action: 'createFromIdea', idea: '嘴硬心软的猫娘咖啡店店长' });
+  check('createFromIdea returns a draft', typeof created.createdDraftId === 'string' && created.drafts.some((draft) => draft.id === created.createdDraftId), JSON.stringify(created).slice(0, 300));
+  check('createFromIdea uses a creative temperature', llmCalls.at(-1)?.temperature > 0.5 && llmCalls.at(-1)?.prompt.includes('猫娘咖啡店店长'));
+  const draft = await fetch(`${base}/api/dsh/persona/card?id=${created.createdDraftId}`).then((response) => response.json());
+  check('created draft keeps both greetings', /### 开场/.test(draft.card?.sections?.opening ?? '') && draft.card.sections.opening.includes('进来躲躲'), JSON.stringify(draft.card?.sections ?? {}).slice(0, 400));
+  check('created draft has lore and examples', draft.card?.lore?.length === 1 && draft.card.sections.examples.includes('拿铁'));
+  llmReply = () => 'not json';
+  const broken = await action({ action: 'createFromIdea', idea: '随便' });
+  check('createFromIdea reports an unparsable reply', broken.ok === false && /解析/.test(broken.message ?? ''), JSON.stringify(broken));
+  await action({ action: 'deleteDraft', cardId: created.createdDraftId });
+  llmReply = null;
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -265,6 +302,7 @@ const clickText = async (label) => {
   await settle();
   return true;
 };
+check('login tab offers one-sentence creation', text().includes('一句话捏人') && window.document.querySelector('input[aria-label="一句话描述角色"]') !== null);
 const cardsTabFirst = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim().startsWith('卡片'));
 if (cardsTabFirst !== undefined) {
   await act(async () => { cardsTabFirst.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });

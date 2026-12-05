@@ -15,7 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
-import { SECTION_KEYS, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
+import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
 import { readFileSync, statSync } from 'node:fs';
 
@@ -369,7 +369,7 @@ function parseJsonLoose(text) {
  * @param {number} maxTokens output budget.
  * @returns {Promise<string>}
  */
-async function runLlmText(llm, selection, system, prompt, maxTokens) {
+async function runLlmText(llm, selection, system, prompt, maxTokens, temperature = 0.2) {
   let text = '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 180000);
@@ -379,7 +379,7 @@ async function runLlmText(llm, selection, system, prompt, maxTokens) {
       model: selection.model,
       system,
       maxTokens,
-      temperature: 0.2,
+      temperature,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       signal: controller.signal,
     })) {
@@ -620,6 +620,79 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
       : [],
   };
   return { ok: true, card, hints };
+}
+
+/**
+ * One-sentence character creation: expand a short idea ("傲娇的猫娘咖啡店店长")
+ * into a complete draft card — sections, two or three greetings, example
+ * dialogue and a few lore entries. The result is a draft, so the user reviews
+ * it in the editor before it can be mounted.
+ * @param {any} ctx Host context.
+ * @param {PersonaStore} store persona store.
+ * @param {string} idea the user's one-line idea (at most 400 characters).
+ * @returns {Promise<{ ok: boolean, draftId?: string, name?: string, message?: string }>}
+ */
+export async function aiCreateFromIdea(ctx, store, idea) {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型，无法捏人' };
+  }
+  const text = String(idea ?? '').trim().slice(0, 400);
+  if (text.length === 0) return { ok: false, message: '先用一句话描述想要的角色' };
+  const system = [
+    '你是角色扮演人格卡作者。用户用一句话描述想要的角色，你把它扩写成一张完整、可直接用于角色扮演的人格卡，严格输出 JSON。',
+    '要求：',
+    '1. 忠于用户的描述；描述没提到的细节可以合理创作，但要前后一致、有记忆点，避免空泛形容词堆砌。',
+    '2. 如果描述点名了已有作品里的角色，按你确知的官方设定写，不确定的不要编造，并在 description 里注明出处。',
+    '3. 用 {{user}} 指代用户，{{char}} 指代角色本人。',
+    '4. 输出格式：{"name":"角色名","description":"一句话简介","tags":["3-6个标签"],"identity":"身份与背景，300-600字","personality":"性格与行为准则，150-300字","style":"语言风格（口癖、称呼、句式），100-200字","scenario":"与 {{user}} 相遇的场景，100-200字","boundaries":"禁忌与边界，50-150字","examples":"2-3段示例对话，每段用 {{user}}: 与 {{char}}: 开头的行","greetings":["2-3条风格不同的开场白，每条80-200字，带动作描写"],"reminder":"每轮提醒，一两句，帮助保持人设","lore":[{"title":"设定名","keys":["触发词"],"content":"最多200字"}]}',
+    '5. lore 2-4 条，写地点、组织、重要人物或物品；只输出 JSON，不要解释。',
+  ].join('\n');
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, `=== 一句话描述 ===\n${text}\n\n=== 输出 ===\n只输出 JSON。`, 4096, 0.8);
+  } catch (error) {
+    return { ok: false, message: `AI 调用失败：${String(error?.message ?? error)}` };
+  }
+  const parsed = parseJsonLoose(reply);
+  const name = typeof parsed?.name === 'string' ? parsed.name.trim().slice(0, 80) : '';
+  if (parsed === null || name.length === 0) {
+    const preview = String(reply ?? '').replace(/\s+/g, ' ').slice(0, 200);
+    return { ok: false, message: `AI 没有返回可解析的人格卡：${preview}` };
+  }
+  const clip = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+  const greetings = (Array.isArray(parsed.greetings) ? parsed.greetings : [parsed.opening])
+    .map((entry) => clip(entry, 1200)).filter((entry) => entry.length > 0).slice(0, 4);
+  const sections = {
+    identity: clip(parsed.identity, 2000),
+    personality: clip(parsed.personality, 1200),
+    style: clip(parsed.style, 800),
+    scenario: clip(parsed.scenario, 800),
+    boundaries: clip(parsed.boundaries, 800),
+    examples: clip(parsed.examples, 2400),
+    opening: joinGreetings(greetings),
+    reminder: clip(parsed.reminder, 400),
+  };
+  const lore = (Array.isArray(parsed.lore) ? parsed.lore : []).slice(0, 6).map((entry) => ({
+    title: clip(entry?.title, 80) || '设定',
+    keys: Array.isArray(entry?.keys) ? entry.keys.map((key) => String(key).trim()).filter(Boolean).slice(0, 12) : [],
+    mode: 'keyword',
+    content: clip(entry?.content, 800),
+  })).filter((entry) => entry.content.length > 0);
+  const saved = store.saveDraft({
+    name,
+    description: clip(parsed.description, 200),
+    tags: [...(Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 8) : []), '一句话捏人'],
+    sections,
+    lore,
+    mode: 'augment',
+    inferred: Object.keys(sections).filter((key) => sections[key].length > 0),
+    source: { kind: 'idea', name: '一句话捏人', raw: text },
+  });
+  store.appendAudit({ type: 'ai-create', draftId: saved.draftId });
+  return { ok: true, draftId: saved.draftId, name };
 }
 
 /**
@@ -1115,6 +1188,12 @@ async function applyAction(deps, body) {
       } catch (error) {
         return { ok: false, error: 'login-import-failed', message: String(error?.message ?? error) };
       }
+      break;
+    }
+    case 'createFromIdea': {
+      const created = await aiCreateFromIdea(deps.ctx, store, body.idea);
+      if (created.ok !== true) return { ok: false, error: 'create-failed', message: created.message ?? '捏人失败' };
+      resultExtra = { createdDraftId: created.draftId, createdName: created.name };
       break;
     }
     case 'login': {
