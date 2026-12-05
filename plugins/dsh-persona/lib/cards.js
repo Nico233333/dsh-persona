@@ -12,10 +12,73 @@ export const SECTION_TITLES = [
   ['identity', '身份与背景'],
   ['personality', '性格与行为准则'],
   ['style', '语言风格'],
+  ['scenario', '场景'],
   ['examples', '示例对话'],
   ['boundaries', '禁忌与边界'],
   ['opening', '开场白'],
+  ['reminder', '每轮提醒'],
 ];
+
+/** Section keys in canonical order. */
+export const SECTION_KEYS = SECTION_TITLES.map(([key]) => key);
+
+/** Card file format version written by {@link serializeCard}. */
+export const CARD_FORMAT_VERSION = 2;
+
+const EXAMPLES_MODES = ['always', 'once', 'off'];
+const OPENING_MODES = ['first', 'context', 'off'];
+
+/**
+ * Normalize per-card render options. Cards written before format 2 stored the
+ * old defaults (`examples: once`, `opening: context`) without the user ever
+ * choosing them; those are read as the new RP defaults instead.
+ * @param {any} options raw options.
+ * @param {{ legacy?: boolean, fallback?: Record<string, any> }} [context]
+ * @returns {{ examples: 'always'|'once'|'off', opening: 'first'|'context'|'off', greeting: number }}
+ */
+export function normalizeOptions(options, context = {}) {
+  const raw = options !== null && typeof options === 'object' ? options : {};
+  const fallback = context.fallback ?? { examples: 'always', opening: 'first', greeting: 0 };
+  let examples = EXAMPLES_MODES.includes(raw.examples) ? raw.examples : fallback.examples;
+  let opening = OPENING_MODES.includes(raw.opening) ? raw.opening : fallback.opening;
+  if (context.legacy === true) {
+    if (examples === 'once') examples = 'always';
+    if (opening === 'context') opening = 'first';
+  }
+  const greetingRaw = Number(raw.greeting);
+  const greeting = Number.isInteger(greetingRaw) && greetingRaw >= -1 && greetingRaw < 64
+    ? greetingRaw
+    : (Number.isInteger(fallback.greeting) ? fallback.greeting : 0);
+  return { examples, opening, greeting };
+}
+
+/**
+ * Split the opening section into individual greetings. Alternate greetings are
+ * separated by `### 开场 N` (or `### Greeting N`) lines inside the section; text
+ * before the first separator is the first greeting. Other `###` headings are
+ * ordinary greeting text.
+ * @param {string|undefined} opening section body.
+ * @returns {string[]}
+ */
+export function splitGreetings(opening) {
+  const text = String(opening ?? '').trim();
+  if (text.length === 0) return [];
+  const parts = text.split(/^###[ \t]*(?:开场白?|greeting)[^\n]*$/im).map((part) => part.trim()).filter((part) => part.length > 0);
+  return parts.length > 0 ? parts : [text];
+}
+
+/**
+ * Join greetings back into one opening section body.
+ * @param {string[]} greetings
+ * @returns {string}
+ */
+export function joinGreetings(greetings) {
+  const list = (Array.isArray(greetings) ? greetings : [])
+    .map((item) => String(item ?? '').trim())
+    .filter((item) => item.length > 0);
+  if (list.length <= 1) return list[0] ?? '';
+  return list.map((item, index) => (index === 0 ? item : `### 开场 ${index + 1}\n\n${item}`)).join('\n\n');
+}
 
 const TITLE_TO_KEY = new Map(SECTION_TITLES.map(([key, title]) => [title, key]));
 const LORE_TITLE = '设定条目';
@@ -268,7 +331,7 @@ export function serializeCard(card) {
   lines.push(`description: ${yamlScalar(card.description ?? '')}`);
   lines.push(`tags: ${yamlScalar(Array.isArray(card.tags) ? card.tags : [])}`);
   lines.push(`avatar: ${yamlScalar(card.avatar ?? '')}`);
-  lines.push('version: 1');
+  lines.push(`version: ${CARD_FORMAT_VERSION}`);
   lines.push(`enabled: ${card.enabled !== false}`);
   lines.push(`draft: ${card.draft === true}`);
   if (extraction !== null) {
@@ -277,9 +340,11 @@ export function serializeCard(card) {
     lines.push(`  inferred: ${yamlScalar(Array.isArray(extraction.inferred) ? extraction.inferred : [])}`);
     lines.push(`  at: ${yamlScalar(extraction.at ?? now)}`);
   }
+  const normalizedOptions = normalizeOptions(options);
   lines.push('options:');
-  lines.push(`  examples: ${yamlScalar(options.examples ?? 'once')}`);
-  lines.push(`  opening: ${yamlScalar(options.opening ?? 'context')}`);
+  lines.push(`  examples: ${yamlScalar(normalizedOptions.examples)}`);
+  lines.push(`  opening: ${yamlScalar(normalizedOptions.opening)}`);
+  lines.push(`  greeting: ${yamlScalar(normalizedOptions.greeting)}`);
   lines.push(`createdAt: ${yamlScalar(card.createdAt ?? now)}`);
   lines.push(`updatedAt: ${yamlScalar(card.updatedAt ?? now)}`);
   lines.push('source:');
@@ -309,41 +374,114 @@ export function serializeCard(card) {
 }
 
 /**
+ * Pick the greeting for one conversation.
+ * @param {string[]} greetings
+ * @param {number} choice greeting index, or -1 for a stable per-conversation pick.
+ * @param {string} [seed] conversation id used for the stable pick.
+ * @returns {string}
+ */
+export function pickGreeting(greetings, choice, seed) {
+  if (!Array.isArray(greetings) || greetings.length === 0) return '';
+  if (Number.isInteger(choice) && choice >= 0) return greetings[Math.min(choice, greetings.length - 1)];
+  let hash = 0;
+  for (const char of String(seed ?? '')) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return greetings[hash % greetings.length];
+}
+
+/**
  * Render the fixed `<persona>` block injected into a main session's system prompt.
+ *
+ * Order: identity → personality → style → scenario → boundaries → the user's
+ * own persona → lore → examples → opening → per-turn reminder. When the block
+ * is over budget, whole optional parts are dropped first (examples, then
+ * keyword lore, then the opening) before the text is cut.
+ *
  * @param {Record<string, any>} card normalized card.
- * @param {{ includeExamples?: boolean, includeOpening?: boolean, userText?: string, maxChars?: number }} options
- *   which optional sections to include, the latest user message used to select
- *   keyword lore entries (omit to render every non-`off` entry), and the
- *   rendered-size budget (clamped to 2000..60000, default {@link MAX_RENDERED_CHARS}).
+ * @param {{
+ *   includeExamples?: boolean,
+ *   includeOpening?: boolean,
+ *   openingMode?: 'first'|'context'|'off',
+ *   firstTurn?: boolean,
+ *   greetingSeed?: string,
+ *   userText?: string,
+ *   userName?: string,
+ *   userPersona?: string,
+ *   maxChars?: number,
+ * }} options
+ *   which optional sections to include, the recent user text used to select
+ *   keyword lore entries (omit to render every non-`off` entry), the user's own
+ *   name/persona for `{{user}}`, and the rendered-size budget (clamped to
+ *   2000..60000, default {@link MAX_RENDERED_CHARS}).
  * @returns {string}
  */
 export function renderPersona(card, options = {}) {
   const maxChars = Number.isFinite(options.maxChars)
     ? Math.min(60000, Math.max(2000, Math.round(options.maxChars)))
     : MAX_RENDERED_CHARS;
+  const cleanName = (value) => String(value ?? '').replace(/[<>{}]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const macros = {
+    user: cleanName(options.userName) || '用户',
+    char: cleanName(card.name) || '角色',
+  };
+  const esc = (text) => escapeText(text, macros);
   const sections = card.sections ?? {};
-  const parts = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
-  for (const [key, title] of SECTION_TITLES) {
-    if (key === 'examples' || key === 'opening') continue;
+  const head = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
+  const core = [];
+  for (const key of ['identity', 'personality', 'style', 'scenario', 'boundaries']) {
     const content = sections[key];
     if (typeof content === 'string' && content.trim().length > 0) {
-      parts.push(`## ${title}`, escapeText(content.trim()), '');
+      const title = SECTION_TITLES.find(([candidate]) => candidate === key)[1];
+      core.push(`## ${title}`, esc(content.trim()), '');
     }
   }
+  const userPersona = typeof options.userPersona === 'string' ? options.userPersona.trim() : '';
+  if (userPersona.length > 0 || macros.user !== '用户') {
+    core.push('## 对话对象（用户扮演的角色）', esc(`名字：${macros.user}${userPersona.length > 0 ? `\n${userPersona}` : ''}`), '');
+  }
+  const loreAlways = [];
+  const loreKeyword = [];
   for (const entry of selectLore(card.lore, options.userText)) {
     if (typeof entry.content !== 'string' || entry.content.trim().length === 0) continue;
-    parts.push(`### ${escapeText(String(entry.title ?? '条目').trim())}`, escapeText(entry.content.trim()), '');
+    const block = [`### ${esc(String(entry.title ?? '条目').trim())}`, esc(entry.content.trim()), ''];
+    (entry.mode === 'always' ? loreAlways : loreKeyword).push(...block);
   }
+  const examples = [];
   if (options.includeExamples === true && typeof sections.examples === 'string' && sections.examples.trim().length > 0) {
-    parts.push('## 示例对话（仅作风格参考）', escapeText(sections.examples.trim()), '');
+    examples.push('## 示例对话（仅作风格参考，不要当成已发生的对话）', esc(sections.examples.trim()), '');
   }
-  if (options.includeOpening === true && typeof sections.opening === 'string' && sections.opening.trim().length > 0) {
-    parts.push('## 开场白（语气参考，不要逐字复述）', escapeText(sections.opening.trim()), '');
+  const opening = [];
+  const openingMode = options.openingMode ?? (options.includeOpening === true ? 'context' : 'off');
+  const greeting = pickGreeting(splitGreetings(sections.opening), card.options?.greeting ?? 0, options.greetingSeed);
+  if (greeting.length > 0 && openingMode !== 'off') {
+    if (openingMode === 'first' && options.firstTurn === true) {
+      opening.push('## 开场白', '这是本对话的第一轮。请以下面这段开场白作为你的第一条回复，保持原意与语气，可以自然衔接用户的第一句话：', esc(greeting), '');
+    } else if (openingMode === 'context') {
+      opening.push('## 开场白（语气参考，不要逐字复述）', esc(greeting), '');
+    }
   }
-  parts.push('</persona>');
-  let text = parts.join('\n').replace(/\n{3,}/g, '\n\n');
+  const reminder = [];
+  if (typeof sections.reminder === 'string' && sections.reminder.trim().length > 0) {
+    reminder.push('## 每轮提醒', esc(sections.reminder.trim()), '');
+  }
+  const assemble = (parts) => [...head, ...parts, '</persona>'].join('\n').replace(/\n{3,}/g, '\n\n');
+  // Drop optional parts, lowest priority first, until the block fits.
+  const candidates = [
+    [core, loreAlways, loreKeyword, examples, opening, reminder],
+    [core, loreAlways, loreKeyword, opening, reminder],
+    [core, loreAlways, opening, reminder],
+    [core, loreAlways, reminder],
+  ];
+  let text = '';
+  let trimmed = false;
+  for (const [index, groups] of candidates.entries()) {
+    text = assemble(groups.flat());
+    trimmed = index > 0;
+    if (text.length <= maxChars) break;
+  }
   if (text.length > maxChars) {
     text = `${text.slice(0, maxChars)}\n…（人格设定已截断）\n</persona>`;
+  } else if (trimmed) {
+    text = text.replace(/<\/persona>$/, '（部分可选内容因长度预算未注入）\n</persona>');
   }
   return text;
 }
@@ -354,25 +492,31 @@ function escapeAttribute(value) {
 }
 
 /** Neutralize card text that could try to close the persona wrapper early. */
-function escapeText(text) {
-  return neutralizeTemplate(String(text ?? '').replace(/<\/?persona/gi, (match) => match.replace('<', '&lt;')));
+function escapeText(text, macros) {
+  return neutralizeTemplate(String(text ?? '').replace(/<\/?persona/gi, (match) => match.replace('<', '&lt;')), macros);
 }
 
 /**
- * DSH expands `{{name}}` tokens in system-prompt sections and throws on
- * unknown variables. Persona cards are data, not templates: known SillyTavern
- * placeholders become plain words, everything else is bracketed so it can
- * never reach the prompt engine as a variable.
+ * Resolve SillyTavern placeholders in card text. Persona cards are data, not
+ * templates: `{{user}}` / `<USER>` become the user's name, `{{char}}` (and its
+ * aliases) / `<BOT>` the character's name, and every other `{{…}}` is
+ * bracketed so it can never reach the host prompt engine as a variable.
  * @param {string} text
+ * @param {{ user?: string, char?: string }} [macros]
  * @returns {string}
  */
-export function neutralizeTemplate(text) {
-  const known = { user: '用户', char: '角色', persona: '角色', name: '角色', bot: '角色' };
-  return String(text ?? '').replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (whole, name) => {
-    const key = String(name).trim().toLowerCase();
-    if (known[key] !== undefined) return known[key];
-    return `〔${String(name).trim()}〕`;
-  });
+export function neutralizeTemplate(text, macros = {}) {
+  const user = typeof macros.user === 'string' && macros.user.length > 0 ? macros.user : '用户';
+  const char = typeof macros.char === 'string' && macros.char.length > 0 ? macros.char : '角色';
+  const known = { user, char, persona: char, name: char, bot: char };
+  return String(text ?? '')
+    .replace(/<(USER|BOT|CHAR)>/g, (whole, name) => (name === 'USER' ? user : char))
+    .replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (whole, name) => {
+      const key = String(name).trim().toLowerCase();
+      if (known[key] !== undefined) return known[key];
+      return `〔${String(name).trim()}〕`;
+    })
+    .replace(/\{\{|\}\}/g, (pair) => (pair === '{{' ? '｛｛' : '｝｝'));
 }
 
 /**

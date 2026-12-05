@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: scripts/e2e/package-lock.json
+      - name: Syntax check
+        working-directory: plugins/dsh-persona
+        run: |
+          node --check index.js
+          node --check client.js
+          for f in lib/*.js; do node --check "$f"; done
+      - name: Smoke tests (host)
+        working-directory: plugins/dsh-persona
+        run: node test-smoke.mjs
+      - name: End-to-end (host route + client in jsdom)
+        working-directory: scripts/e2e
+        run: |
+          npm ci
+          npm test

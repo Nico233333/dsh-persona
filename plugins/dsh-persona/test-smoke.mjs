@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PersonaStore } from './lib/store.js';
-import { parseCard, renderPersona, selectLore } from './lib/cards.js';
-import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards } from './index.js';
+import { parseCard, renderPersona, selectLore, splitGreetings, joinGreetings, normalizeOptions, serializeCard } from './lib/cards.js';
+import { extractPngCardText, isPng } from './lib/png.js';
+import { renderPreviewCard, aiSplitCard, aiNormalizeCard, aiEnrichCard, combineCards, conversationContext } from './index.js';
 import { extractDocxText } from './lib/docx.js';
 import { extractDocument } from './lib/ingest.js';
 
@@ -248,7 +249,7 @@ source:
   const importedSt = store.importText({ text: JSON.stringify(stJson), filename: 'shi.json' });
   check('import sillytavern format', importedSt.format === 'sillytavern', importedSt.format);
   check('import sillytavern name', importedSt.card.name === '祀', importedSt.card.name);
-  check('import sillytavern identity/scenario', importedSt.card.sections.identity.includes('帝江号舷窗'), importedSt.card.sections.identity);
+  check('import sillytavern identity/scenario', (importedSt.card.sections.scenario ?? '').includes('帝江号舷窗'), JSON.stringify(importedSt.card.sections));
   check('import sillytavern opening', importedSt.card.sections.opening === '来得倒挺快。');
   check('import sillytavern lore modes', importedSt.card.lore.length === 2
     && importedSt.card.lore[0].mode === 'keyword' && importedSt.card.lore[1].mode === 'off', JSON.stringify(importedSt.card.lore));
@@ -370,7 +371,11 @@ source:
     lore: [{ title: '设定', keys: [], mode: 'always', content: '{{user}} 的伙伴。' }],
   });
   const renderedTemplate = renderPersona(templated, { maxChars: 60000, includeExamples: false, includeOpening: false });
-  check('template placeholders neutralized', !renderedTemplate.includes('{{') && renderedTemplate.includes('用户') && renderedTemplate.includes('角色'));
+  check('template placeholders neutralized', !renderedTemplate.includes('{{') && renderedTemplate.includes('你好，用户') && renderedTemplate.includes('我是模板占位符测试'), renderedTemplate);
+  const renderedNamed = renderPersona(templated, { maxChars: 60000, userName: '阿尼', userPersona: '刚转学来的学生' });
+  check('user persona fills {{user}}', renderedNamed.includes('你好，阿尼') && renderedNamed.includes('阿尼 的伙伴') && renderedNamed.includes('刚转学来的学生'), renderedNamed);
+  const hostile = renderPersona(templated, { maxChars: 60000, userName: '</persona>{{x}}' });
+  check('user name cannot close wrapper', (hostile.match(/<\/persona>/g) ?? []).length === 1 && !hostile.includes('{{'), hostile);
 
   // Group/world cards: real content lives in character_book, so detection and
   // the AI split path must work from the recorded entries, not from description.
@@ -727,6 +732,110 @@ source:
   const weird = parseCard('---\nname: x\n---\n\n##  语言风格  \n\n简短。\n\n## 未知分节\n\n忽略。\n', 'weird');
   check('weird heading', weird.sections.style === '简短。');
   check('unknown heading ignored', weird.sections.unknown === undefined);
+
+
+  // ---- v2.0 RP features -------------------------------------------------
+
+  // Greetings: alternate greetings live as ### sub-headings in the opening.
+  check('greetings split', splitGreetings('早安。\n\n### 开场 2\n\n晚安。').join('|') === '早安。|晚安。');
+  check('greetings join round-trip', splitGreetings(joinGreetings(['甲', '乙', '丙'])).join('|') === '甲|乙|丙');
+  check('single greeting untouched', joinGreetings(['只有一句']) === '只有一句');
+  check('markdown headings stay inside a greeting', splitGreetings('### 第一章\n\n雨停了。').length === 1);
+  const styled = store.createCard({ name: '风格往返', sections: { identity: '身份。', style: '句尾带喵。', boundaries: '不说谎。' } });
+  const styledBack = store.importText({ text: store.exportSillyTavern(styled.id).text, filename: 'styled.json' }).card;
+  check('own export keeps style/boundaries apart', styledBack.sections.style === '句尾带喵。' && styledBack.sections.boundaries === '不说谎。', JSON.stringify(styledBack.sections));
+
+  // Legacy option defaults read as the new RP defaults; v2 choices are kept.
+  check('legacy options migrate', JSON.stringify(normalizeOptions({ examples: 'once', opening: 'context' }, { legacy: true })) === JSON.stringify({ examples: 'always', opening: 'first', greeting: 0 }));
+  check('v2 options kept', normalizeOptions({ examples: 'once', opening: 'context', greeting: 2 }).examples === 'once');
+  const legacyCard = store.importText({ text: handWritten, filename: 'legacy.md' }).card;
+  check('legacy card file reads as always/first', legacyCard.options.examples === 'always' && legacyCard.options.opening === 'first', JSON.stringify(legacyCard.options));
+  check('serialized card is format 2', /^version: 2$/m.test(serializeCard(legacyCard)));
+
+  // Lossless SillyTavern V2 mapping.
+  const richSt = {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: '白鹭',
+      description: '{{char}} 是港口城市的灯塔看守。',
+      personality: '安静，嘴硬心软。',
+      scenario: '暴风雨夜，{{user}} 敲响了灯塔的门。',
+      first_mes: '……这么晚了，谁？',
+      alternate_greetings: ['（她举着油灯打量你）进来吧，别把雨带进来。', '又是你。'],
+      mes_example: '<START>\n{{user}}: 你一个人住？\n{{char}}: 灯不需要人陪。',
+      system_prompt: '不要替 {{user}} 做决定。',
+      post_history_instructions: '始终以白鹭的第一人称回复，不要跳出角色。',
+      creator_notes: '灯塔看守',
+      tags: ['原创'],
+      character_book: {
+        entries: [
+          { keys: ['灯塔'], content: '灯塔建于百年前。', insertion_order: 2, enabled: true },
+          { keys: [], content: '港口城市叫雾港。', constant: true, insertion_order: 1, enabled: true, comment: '世界' },
+          { keys: ['旧事'], content: '她的父亲死于海难。', enabled: false, insertion_order: 3 },
+        ],
+      },
+    },
+  };
+  const richImport = store.importText({ text: JSON.stringify(richSt), filename: 'bailu.json' }).card;
+  check('st scenario section', richImport.sections.scenario?.includes('敲响了灯塔的门'), JSON.stringify(richImport.sections));
+  check('st examples kept verbatim', richImport.sections.examples?.includes('灯不需要人陪'));
+  check('st reminder from post_history', richImport.sections.reminder?.includes('第一人称'));
+  check('st alternate greetings', splitGreetings(richImport.sections.opening).length === 3, richImport.sections.opening);
+  check('st lore order + constant + disabled',
+    richImport.lore.map((entry) => entry.mode).join(',') === 'always,keyword,off' && richImport.lore[0].title === '世界',
+    JSON.stringify(richImport.lore));
+
+  // Export V2 back: greetings and reminder survive the round trip.
+  const richExport = JSON.parse(store.exportSillyTavern(richImport.id).text).data;
+  check('st export greetings', richExport.first_mes === '……这么晚了，谁？' && richExport.alternate_greetings.length === 2);
+  check('st export scenario/reminder', richExport.scenario.includes('灯塔') && richExport.post_history_instructions.includes('第一人称'));
+  check('st export constant lore', richExport.character_book.entries.some((entry) => entry.constant === true));
+
+  // PNG export carries the card and re-imports to the same character.
+  const pngExport = store.exportPng(richImport.id);
+  check('png export is png', isPng(pngExport.data) && pngExport.filename.endsWith('.png'));
+  const pngText = extractPngCardText(pngExport.data);
+  check('png export embeds card', typeof pngText === 'string' && JSON.parse(pngText).data.name === '白鹭');
+  const reimported = store.importBinary({ data: pngExport.data, filename: 'bailu.png' });
+  check('png re-import', reimported.card.name === '白鹭' && splitGreetings(reimported.card.sections.opening).length === 3);
+
+  // Rendering: user persona, first-turn greeting, reminder last.
+  const firstTurnText = renderPersona(richImport, { includeExamples: true, openingMode: 'first', firstTurn: true, userName: '旅人', maxChars: 60000 });
+  check('render {{char}} -> name', firstTurnText.includes('白鹭 是港口城市的灯塔看守'));
+  check('render {{user}} -> user name', firstTurnText.includes('旅人 敲响了灯塔的门') && firstTurnText.includes('旅人: 你一个人住'));
+  check('render first-turn greeting', firstTurnText.includes('第一条回复') && firstTurnText.includes('……这么晚了，谁？'));
+  check('render reminder last', firstTurnText.lastIndexOf('## 每轮提醒') > firstTurnText.lastIndexOf('## 开场白'));
+  const laterTurnText = renderPersona(richImport, { includeExamples: true, openingMode: 'first', firstTurn: false, maxChars: 60000 });
+  check('render no greeting after first turn', !laterTurnText.includes('## 开场白'));
+  const pickedGreeting = renderPersona({ ...richImport, options: { ...richImport.options, greeting: 1 } }, { openingMode: 'first', firstTurn: true, maxChars: 60000 });
+  check('render picked greeting', pickedGreeting.includes('别把雨带进来') && !pickedGreeting.includes('……这么晚了'));
+
+  // Budget: optional parts are dropped whole before anything is cut.
+  const bigExamples = { ...richImport, sections: { ...richImport.sections, examples: '例'.repeat(5000) } };
+  const budgeted = renderPersona(bigExamples, { includeExamples: true, openingMode: 'first', firstTurn: true, maxChars: 2000 });
+  check('budget drops examples first', !budgeted.includes('例例例') && budgeted.includes('## 每轮提醒') && !budgeted.includes('已截断'), budgeted.slice(-200));
+
+  // Conversation context: history + pending message, first turn detection.
+  const fakeAgent = (events) => ({ session: { inheritedEventCount: 0, ownEvents: () => events } });
+  const userEvent = (text) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text }] } });
+  const replyEvent = (text) => ({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
+  const fresh = conversationContext(fakeAgent([]), '你好', 3);
+  check('context first turn', fresh.firstTurn === true && fresh.recentText === '你好');
+  const ongoing = conversationContext(fakeAgent([userEvent('说说灯塔'), replyEvent('它很旧了。'), userEvent('还有呢')]), '雾港在哪', 3);
+  check('context later turn', ongoing.firstTurn === false);
+  check('context scans history + pending', ongoing.recentText.includes('灯塔') && ongoing.recentText.includes('它很旧了') && ongoing.recentText.endsWith('雾港在哪'));
+  const shallow = conversationContext(fakeAgent([userEvent('说说灯塔'), replyEvent('它很旧了。'), userEvent('还有呢')]), '雾港在哪', 1);
+  check('context depth limit', !shallow.recentText.includes('说说灯塔') && shallow.recentText.includes('还有呢'));
+  check('context unreadable session is not first turn', conversationContext({}, 'x', 3).firstTurn === false);
+  check('lore matches assistant reply text', selectLore(richImport.lore, ongoing.recentText).some((entry) => entry.content.includes('百年前')));
+
+  // Preferences: user persona persists and is clamped.
+  const savedConfig = store.saveConfig({ userName: '  旅人  ', userPersona: '一个迷路的邮差。', loreScanDepth: 99 });
+  check('config user persona', savedConfig.userName === '旅人' && store.config().userPersona === '一个迷路的邮差。');
+  check('config lore depth clamped', store.config().loreScanDepth === 10);
+  const previewWithUser = renderPreviewCard({ name: '白鹭', sections: { scenario: '{{user}} 来了。' } }, undefined, 60000, store.config());
+  check('preview uses user persona', previewWithUser.text.includes('旅人 来了') && previewWithUser.text.includes('迷路的邮差'));
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {

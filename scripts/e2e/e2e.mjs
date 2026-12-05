@@ -1,0 +1,246 @@
+/**
+ * End-to-end check for dsh-persona without a running DeepSeek Harness.
+ *
+ * - Host half: `apply(ctx)` runs against a small fake Cordis context. Its HTTP
+ *   route is served by a local server, and a fake main-session agent receives
+ *   the persona prompt section exactly as DSH would register it.
+ * - Client half: `client.js` is loaded through a stub module loader and its
+ *   persona page is rendered with React in jsdom, talking to the real route.
+ *
+ * Run: `npm install && npm test` in this folder.
+ */
+import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pluginDir = process.env.PLUGIN_DIR ?? join(here, '..', '..', 'plugins', 'dsh-persona');
+const dataDir = mkdtempSync(join(tmpdir(), 'dsh-persona-e2e-'));
+process.env.DSH_PERSONA_DIR = dataDir;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+let failures = 0;
+function check(label, condition, detail) {
+  if (condition) console.log(`ok   ${label}`);
+  else {
+    failures += 1;
+    console.log(`FAIL ${label}${detail === undefined ? '' : ` — ${String(detail).slice(0, 400)}`}`);
+  }
+}
+
+// The DOM globals must exist before react-dom is imported (it probes them once).
+const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://127.0.0.1/', pretendToBeVisual: true });
+const { window } = dom;
+globalThis.window = window;
+globalThis.document = window.document;
+Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true });
+globalThis.HTMLElement = window.HTMLElement;
+window.confirm = () => true;
+const { default: React, act } = await import('react');
+const { createRoot } = await import('react-dom/client');
+
+// ---------------------------------------------------------------- fake host
+function makeScope() {
+  const listeners = new Map();
+  return {
+    listeners,
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    emit(name, payload) {
+      for (const fn of listeners.get(name) ?? []) fn(payload);
+    },
+    async waterfall(name, payload) {
+      let result;
+      for (const fn of listeners.get(name) ?? []) result = await fn(payload, async () => ({ kind: 'enter' }));
+      return result;
+    },
+    effect(fn) {
+      const dispose = fn();
+      return typeof dispose === 'function' ? dispose : () => {};
+    },
+  };
+}
+
+const sections = new Map();
+function makeAgent(id) {
+  const events = [];
+  const scope = makeScope();
+  const agent = {
+    id,
+    session: { header: {}, inheritedEventCount: 0, ownEvents: () => events },
+    ctx: {
+      ...scope,
+      systemPrompt: {
+        section(definition) {
+          sections.set(id, definition);
+          return () => sections.delete(id);
+        },
+      },
+    },
+  };
+  return { agent, events, scope };
+}
+
+let routeHandler = null;
+const hostScope = makeScope();
+const agentsList = [];
+const hostCtx = {
+  ...hostScope,
+  logger: { warn: (...args) => console.warn('[host]', ...args), info() {}, debug() {} },
+  get(name) {
+    if (name === 'agents') return { list: () => agentsList, get: (id) => agentsList.find((agent) => agent.id === id) };
+    return undefined;
+  },
+  inject(names, fn) {
+    if (names.includes('webServer')) {
+      fn({ get: () => ({ register: (route) => { routeHandler = route.handler; return () => {}; } }), effect: (f) => f() });
+    }
+  },
+};
+
+const host = await import(join(pluginDir, 'index.js'));
+host.apply(hostCtx);
+check('host registers route', typeof routeHandler === 'function');
+
+const server = createServer((req, res) => routeHandler(req, res));
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+// ------------------------------------------------------- host-side behavior
+const action = async (body) => {
+  const response = await fetch(`${base}/api/dsh/persona/action`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dsh-persona-action': '1' },
+    body: JSON.stringify(body),
+  });
+  return response.json();
+};
+
+const stCard = {
+  spec: 'chara_card_v2',
+  data: {
+    name: '白鹭',
+    description: '{{char}} 是灯塔看守。',
+    personality: '安静。',
+    scenario: '暴风雨夜，{{user}} 敲门。',
+    first_mes: '……这么晚了，谁？',
+    alternate_greetings: ['进来吧。'],
+    mes_example: '{{user}}: 你好\n{{char}}: 嗯。',
+    post_history_instructions: '始终保持角色。',
+    character_book: { entries: [{ keys: ['灯塔'], content: '灯塔建于百年前。' }] },
+  },
+};
+const imported = await fetch(`${base}/api/dsh/persona/import-file?filename=bailu.json`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/octet-stream', 'x-dsh-persona-action': '1' },
+  body: JSON.stringify(stCard),
+}).then((response) => response.json());
+const importedId = imported?.imported?.id ?? imported?.results?.[0]?.imported?.id;
+check('import route maps ST card without a model', typeof importedId === 'string', JSON.stringify(imported));
+
+const configSaved = await action({ action: 'saveConfig', config: { userName: '旅人', userPersona: '迷路的邮差' } });
+check('saveConfig accepts user persona', configSaved?.config?.userName === '旅人', JSON.stringify(configSaved?.config));
+const loggedIn = await action({ action: 'login', cardId: importedId });
+check('login', loggedIn?.ok !== false, JSON.stringify(loggedIn).slice(0, 200));
+
+const { agent, events, scope } = makeAgent('sess-main');
+agentsList.push(agent);
+hostScope.emit('agent/created', { agent });
+const section = sections.get('sess-main');
+check('section registered', section !== undefined && section.name === 'persona');
+check('section disables host interpolation', section?.interpolate === false);
+
+// Turn 1: a message enters the inbox, then the prompt is assembled.
+scope.emit('agent/inbox/inserted', { agent, message: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+let prompt = section.text();
+check('turn 1 greets with the opening', prompt.includes('第一条回复') && prompt.includes('……这么晚了，谁？'), prompt);
+check('turn 1 resolves {{user}}/{{char}}', prompt.includes('旅人 敲门') && prompt.includes('白鹭 是灯塔看守') && !prompt.includes('{{'));
+check('turn 1 keyword lore stays out', !prompt.includes('百年前'));
+await scope.waterfall('agent/pre-step', { agent, messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }] });
+events.push({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+events.push({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '……这么晚了，谁？' }] } } });
+
+// Turn 2: the keyword is in the NEW message — lore must apply this turn, not next.
+scope.emit('agent/inbox/inserted', { agent, message: { role: 'user', content: [{ type: 'text', text: '这座灯塔多老了？' }] } });
+prompt = section.text();
+check('turn 2 no greeting', !prompt.includes('第一条回复'));
+check('turn 2 keyword lore applies to the current message', prompt.includes('百年前'), prompt);
+check('examples stay after turn 1', prompt.includes('示例对话'));
+check('reminder present', prompt.includes('始终保持角色'));
+
+const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
+const pngBytes = Buffer.from(await png.arrayBuffer());
+check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
+
+// ------------------------------------------------------------ client half
+const nodeFetch = globalThis.fetch;
+window.fetch = (url, options) => nodeFetch(new URL(String(url), base), options);
+globalThis.fetch = window.fetch;
+let clientModule = null;
+window.__ModuleLoader__ = { load: (module) => { clientModule = module.factory((name) => (name === 'react' ? React : {})); } };
+window.eval(readFileSync(join(pluginDir, 'client.js'), 'utf8'));
+check('client module loads', clientModule !== null);
+const components = {};
+clientModule.apply({
+  get: () => null,
+  slots: {
+    inject: (name, fn) => fn(),
+    register: (meta, component) => { components[meta.name] = component; return () => {}; },
+  },
+});
+check('client registers page', typeof components.main === 'function');
+
+const root = createRoot(window.document.getElementById('root'));
+const settle = async (ms = 400) => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); }); };
+await act(async () => { root.render(React.createElement(components.main)); });
+await settle();
+const text = () => window.document.body.textContent ?? '';
+const clickText = async (label) => {
+  const target = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim() === label);
+  if (target === undefined) return false;
+  await act(async () => { target.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle();
+  return true;
+};
+const cardsTabFirst = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim().startsWith('卡片'));
+if (cardsTabFirst !== undefined) {
+  await act(async () => { cardsTabFirst.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle();
+}
+check('page shows the imported card', text().includes('白鹭'), text().slice(0, 300));
+check('card tile offers PNG export', [...window.document.querySelectorAll('option')].some((option) => option.textContent.includes('酒馆角色卡 PNG')));
+
+const settingsTab = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim() === '设置');
+if (settingsTab !== undefined) {
+  await act(async () => { settingsTab.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle();
+}
+check('settings shows user persona', text().includes('你的人设') && text().includes('设定条目扫描范围'), text().slice(0, 400));
+const nameInput = [...window.document.querySelectorAll('input')].find((input) => input.getAttribute('placeholder')?.includes('你的名字'));
+check('user name field is filled from config', nameInput?.value === '旅人', nameInput?.value);
+
+const editOpened = await (async () => {
+  const cardsTab = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim().startsWith('卡片'));
+  if (cardsTab !== undefined) {
+    await act(async () => { cardsTab.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+  }
+  return clickText('编辑');
+})();
+check('editor opens', editOpened);
+await settle(600);
+check('editor has scenario + reminder sections', text().includes('场景') && text().includes('每轮提醒'), text().slice(0, 600));
+check('editor offers greeting choice', text().includes('用哪个开场白') && text().includes('每个对话随机'));
+check('editor preview shows first-turn opening', text().includes('第一条回复'));
+
+await act(async () => { root.unmount(); });
+server.close();
+rmSync(dataDir, { recursive: true, force: true });
+console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
+process.exitCode = failures === 0 ? 0 : 1;
