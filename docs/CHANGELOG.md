@@ -4,7 +4,7 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [2.2.0] — unreleased
+## [2.2.0] — 2026-12-05
 
 ### Added
 - **One-sentence character creation (一句话捏人)**: describe a character in
@@ -53,7 +53,7 @@ All notable changes to **dsh-persona**. The format follows
   kept apart from the page's state.
 - Switching a conversation's cast clears a stale out-of-character flag.
 
-## [2.1.0] — unreleased
+## [2.1.0] — 2026-12-05 (shipped in 2.2.0)
 
 ### Added
 - **Per-conversation mounts**: the composer chip's quick panel mounts a card
