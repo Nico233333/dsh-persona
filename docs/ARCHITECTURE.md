@@ -93,6 +93,18 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   原生「分支」按钮分出的对话没有 `parentSession`，插件在 `agent/created` 里按用户消息 id
   （fork 会保留原消息 id）找到父对话再接上。
 
+### 动态人设（2.2）
+
+- **成长**：`growth` 打开时，剧情记录员的 JSON 可以带 `growth: [{ section, text, reason }]`，存进
+  `proposals/<cardId>.json` 等用户决定。采纳走 `store.updateCard(..., { label })`：先归档旧版本并在
+  `history/<id>/labels.json` 记下原因，再把这句话追加到对应分节；
+- **情境 / 条件表现**是两个普通分节（`## 情境`、`## 条件表现`），不原样注入：`storyOptions()` 用
+  `parseSituations()` / `parseConditions()` 解析，按「剧情里指定的情境 > 条件成立 > 关键词命中」选一套情境，
+  条件表现只注入成立的那几行。条件语法见 `evalCondition()`；
+- **你的身份**：此对话 `story.user` > `card-users.json` 里这个角色的设置 > `config.userName/userPersona`，
+  再加上剧情记录员记下的头衔；
+- **时间线**：`cardTimeline()` 合并版本（可恢复）、成长建议、记忆，按时间倒序。
+
 ## 状态与文件
 
 ```
@@ -103,13 +115,15 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
 ├── audit.jsonl       审计日志（JSON Lines，best-effort）
 ├── personas/         正式卡 <id>.md
 ├── drafts/           草稿 <id>.md（draft: true）
-├── history/<id>/     保存前快照 <epoch>-<rand>.md（每卡最近 10 版）
+├── history/<id>/     保存前快照 <epoch>-<rand>.md（每卡最近 30 版）+ labels.json（版本被替换的原因）
 ├── sources/          导入原文 <id>.raw（不参与注入）
 ├── images/           拆图/头像原图
 ├── avatars/          头像文件
 ├── splits/           插画拆分计划 <id>.json
 ├── stories/          每个对话的剧情 <sessionId>.json（最多 500 个，旧的先删）
-└── memories/         每个角色的记忆 <cardId>.json（最多 80 条，置顶的不淘汰）
+├── memories/         每个角色的记忆 <cardId>.json（最多 80 条，置顶的不淘汰）
+├── proposals/        每个角色的成长建议 <cardId>.json
+└── card-users.json   你在每个角色面前的身份
 ```
 
 卡片是单个 Markdown 文件，YAML frontmatter 存元数据（`version: 2`，`options.examples` /

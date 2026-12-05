@@ -368,6 +368,66 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   llmReply = null;
 }
 
+// Dynamic persona: growth suggestions, situations, conditional rules, per-card identity, timeline.
+{
+  const storyAgent = agentsList.find((candidate) => candidate.id === 'sess-story');
+  const storyUrl = `${base}/api/dsh/persona/story?sessionId=sess-story`;
+  llmReply = (system) => (system.includes('剧情记录员') ? JSON.stringify({
+    summary: '白鹭开始信任阿青。',
+    characters: { 白鹭: { affection: 90, growth: [
+      { section: 'personality', text: '对阿青不再设防，会主动关心。', reason: '阿青连续三晚帮忙修灯' },
+      { section: 'scenario', text: '灯塔多了一个常客。', reason: '阿青常来' },
+    ] } },
+  }) : '{}');
+  const kept = await action({ action: 'keepStory', sessionId: 'sess-story' });
+  check('keeper asks for growth when enabled', llmCalls.at(-1)?.system.includes('growth'));
+  const proposals = kept.story?.members?.[0]?.proposals ?? [];
+  check('growth suggestions wait for a decision', proposals.length === 2 && kept.proposalsAdded === 2, JSON.stringify(kept).slice(0, 300));
+  const accepted = await action({ action: 'resolveGrowth', sessionId: 'sess-story', cardId: importedId, proposalId: proposals[0].id, accept: true });
+  check('accepting growth updates the card', accepted.ok !== false && accepted.story.members[0].proposals.length === 1);
+  const grown = await fetch(`${base}/api/dsh/persona/card?id=${importedId}`).then((response) => response.json());
+  check('grown personality keeps the old text', grown.card.sections.personality.includes('安静') && grown.card.sections.personality.includes('不再设防'), grown.card.sections.personality);
+  await action({ action: 'resolveGrowth', sessionId: 'sess-story', cardId: importedId, proposalId: proposals[1].id, accept: false });
+  const again = await action({ action: 'resolveGrowth', sessionId: 'sess-story', cardId: importedId, proposalId: proposals[1].id, accept: true });
+  check('a decided suggestion cannot be decided twice', again.ok === false);
+  let timeline = await fetch(`${base}/api/dsh/persona/timeline?id=${importedId}`).then((response) => response.json());
+  const grownVersion = timeline.timeline.find((event) => event.kind === 'version' && event.label.includes('成长'));
+  check('timeline labels the version before growth', grownVersion !== undefined && timeline.timeline.some((event) => event.kind === 'growth-accepted') && timeline.timeline.some((event) => event.kind === 'growth-rejected') && timeline.timeline.some((event) => event.kind === 'memory'), JSON.stringify(timeline.timeline.slice(0, 6)));
+  await action({ action: 'restoreVersion', cardId: importedId, at: grownVersion.version });
+  const restored = await fetch(`${base}/api/dsh/persona/card?id=${importedId}`).then((response) => response.json());
+  check('timeline restore rolls growth back', !restored.card.sections.personality.includes('不再设防'));
+
+  // Situations + conditional rules on the card, driven by state and keywords.
+  const card = restored.card;
+  await action({ action: 'saveCard', cardId: importedId, card: { ...card, sections: {
+    ...card.sections,
+    situations: '### 战斗\n- keys: 剑, 怪物\n语气冷静，句子很短。\n\n### 亲密\n- when: 好感 >= 95\n语气温柔。',
+    conditions: '- 好感 >= 80：会叫阿青的小名\n- 好感 < 30：几乎不说话',
+  } } });
+  storyAgent.ctx.emit('agent/inbox/inserted', { agent: storyAgent, message: { role: 'user', content: [{ type: 'text', text: '外面有怪物！' }] } });
+  let dynamicPrompt = sections.get('sess-story').text();
+  check('keyword switches the situation', dynamicPrompt.includes('当前情境：战斗') && dynamicPrompt.includes('句子很短'), dynamicPrompt.slice(-700));
+  check('conditional rule follows state', dynamicPrompt.includes('会叫阿青的小名') && !dynamicPrompt.includes('几乎不说话'));
+  await action({ action: 'setStory', sessionId: 'sess-story', states: { [importedId]: { affection: 96, scene: '' } } });
+  storyAgent.ctx.emit('agent/inbox/inserted', { agent: storyAgent, message: { role: 'user', content: [{ type: 'text', text: '晚安' }] } });
+  dynamicPrompt = sections.get('sess-story').text();
+  check('state condition switches the situation', dynamicPrompt.includes('当前情境：亲密'));
+  await action({ action: 'setStory', sessionId: 'sess-story', states: { [importedId]: { scene: '战斗' } } });
+  check('manual scene wins', sections.get('sess-story').text().includes('当前情境：战斗'));
+
+  // Who the user is to this character (global conversation without its own identity).
+  await action({ action: 'setCardUser', cardId: importedId, name: '小邮差', persona: '每周来送一次信' });
+  const mainPrompt = sections.get('sess-main').text();
+  check('per-card identity replaces the global persona', mainPrompt.includes('名字：小邮差') && mainPrompt.includes('每周来送一次信') && !/名字：旅人/.test(mainPrompt), mainPrompt.slice(-600));
+  check('a story identity still wins', sections.get('sess-story').text().includes('名字：阿青'));
+  timeline = await fetch(`${base}/api/dsh/persona/timeline?id=${importedId}`).then((response) => response.json());
+  check('timeline route returns the card identity', timeline.cardUser?.name === '小邮差');
+  await action({ action: 'saveConfig', config: { growth: false } });
+  await action({ action: 'keepStory', sessionId: 'sess-story' });
+  check('growth can be switched off', !llmCalls.at(-1)?.system.includes('growth'));
+  llmReply = null;
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -443,6 +503,8 @@ await settle(600);
 check('editor has scenario + reminder sections', text().includes('场景') && text().includes('每轮提醒'), text().slice(0, 600));
 check('editor offers greeting choice', text().includes('用哪个开场白') && text().includes('每个对话随机'));
 check('editor preview shows first-turn opening', text().includes('第一条回复'));
+check('editor has situations, conditions and identity', text().includes('情境') && text().includes('条件表现') && text().includes('对这个角色而言，你是'), text().slice(0, 300));
+check('editor offers the timeline', await clickText('时间线') && text().includes('成长') && text().includes('恢复'), text().slice(0, 400));
 
 
 // Quick panel from the composer chip: mount for this conversation, then add a group member.
@@ -479,7 +541,7 @@ await act(async () => { root.unmount(); });
   });
   await settle();
   const badge = window.document.querySelector('[data-persona-story]');
-  check('chip shows affection beside the persona', badge?.textContent.includes('♥88'), badge?.textContent);
+  check('chip shows affection beside the persona', /♥\d+/.test(badge?.textContent ?? ''), badge?.textContent);
   await act(async () => { badge.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
   await settle(600);
   check('story tab opens from the badge', text().includes('前情提要') && text().includes('剧情线') && text().includes('记得的事'), text().slice(0, 500));

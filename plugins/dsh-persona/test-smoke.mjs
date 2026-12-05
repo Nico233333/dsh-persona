@@ -919,6 +919,13 @@ source:
   const branch = storyStore.branch('root', 'kid', 5);
   check('branch takes the snapshot before the cut', branch.summary === '' && branch.states.heron === undefined && branch.parentSessionId === 'root', JSON.stringify(branch));
   check('branch hides later memories', storyStore.visibleMemories('heron', branch).map((item) => item.text).join() === '记得A,记得B');
+  {
+    const grownStore = new PersonaStore({ dir: join(dir, 'grow') });
+    const grownCard = grownStore.createCard({ name: '成长测试', sections: { personality: '冷淡' } });
+    grownStore.updateCard(grownCard.id, { sections: { personality: '冷淡\n开始关心人' } }, { label: '成长：被救了一次' });
+    const versions = grownStore.listHistory(grownCard.id);
+    check('archived version carries its growth label', versions.length === 1 && versions[0].label === '成长：被救了一次', JSON.stringify(versions));
+  }
   check('parent found by anchors', storyStore.findParentByAnchors(['u1', 'u2'], 'other') === 'root');
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

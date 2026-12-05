@@ -30,6 +30,7 @@ const MAX_GROUP_MEMBERS = 6;
 /** How a group chat picks who speaks: the model decides, or members take turns. */
 export const GROUP_MODES = ['natural', 'round'];
 export const OOC_MODES = ['off', 'mark', 'auto'];
+const MAX_HISTORY = 30;
 
 /** @param {unknown} value @returns {string[]} unique, safe card ids, capped. */
 function normalizeMembers(value) {
@@ -1311,7 +1312,7 @@ export class PersonaStore {
    * newest 10 versions. Best-effort: a history failure never blocks a save.
    * @param {Record<string, any>} card card about to be overwritten.
    */
-  archiveCard(card) {
+  archiveCard(card, label = '') {
     if (card === null || typeof card !== 'object' || typeof card.id !== 'string') return;
     try {
       const dir = join(this.historyDir, card.id);
@@ -1323,10 +1324,16 @@ export class PersonaStore {
       const epoch = Math.max(Date.now(), ...existing.map((value) => value + 1));
       const stamp = `${epoch}-${Math.random().toString(36).slice(2, 6)}`;
       writeFileSync(join(dir, `${stamp}.md`), serializeCard(card), 'utf8');
+      // A label says why the version after this one exists (growth, restore).
+      const labelsPath = join(dir, 'labels.json');
+      const labels = this.readJson(labelsPath, {});
+      if (typeof label === 'string' && label.length > 0) labels[stamp] = label.slice(0, 120);
       const files = readdirSync(dir).filter((name) => name.endsWith('.md')).sort();
-      for (const old of files.slice(0, Math.max(0, files.length - 10))) {
+      for (const old of files.slice(0, Math.max(0, files.length - MAX_HISTORY))) {
         try { unlinkSync(join(dir, old)); } catch { /* already gone */ }
+        delete labels[old.slice(0, -3)];
       }
+      this.writeJson(labelsPath, labels);
     } catch {
       /* history is a convenience, never a save blocker */
     }
@@ -1336,11 +1343,12 @@ export class PersonaStore {
   listHistory(id) {
     try {
       const dir = join(this.historyDir, id);
+      const labels = this.readJson(join(dir, 'labels.json'), {});
       return readdirSync(dir)
         .filter((name) => name.endsWith('.md'))
         .sort()
         .reverse()
-        .map((name) => ({ at: name.slice(0, -3), size: statSync(join(dir, name)).size }));
+        .map((name) => ({ at: name.slice(0, -3), size: statSync(join(dir, name)).size, label: typeof labels[name.slice(0, -3)] === 'string' ? labels[name.slice(0, -3)] : '' }));
     } catch {
       return [];
     }
@@ -1360,7 +1368,7 @@ export class PersonaStore {
   restoreHistory(id, at) {
     const text = this.readHistory(id, at);
     const current = this.getCard(id);
-    if (current !== null) this.archiveCard(current);
+    if (current !== null) this.archiveCard(current, '回滚前的版本');
     writeFileSync(join(this.personasDir, `${id}.md`), text, 'utf8');
     this.appendAudit({ type: 'card-restore', cardId: id, at });
     return this.getCard(id);
@@ -1405,7 +1413,7 @@ export class PersonaStore {
     return this.readCard(this.draftsDir, id);
   }
 
-  updateCard(id, patch) {
+  updateCard(id, patch, meta = {}) {
     const card = this.getCard(id);
     if (card === null) throw new Error(`卡片不存在: ${id}`);
     const sections = {};
@@ -1429,9 +1437,9 @@ export class PersonaStore {
         : normalizeOptions(patch.options, { fallback: card.options }),
       updatedAt: new Date().toISOString(),
     };
-    this.archiveCard(card);
+    this.archiveCard(card, meta.label ?? '');
     this.writeCard(this.personasDir, next);
-    this.appendAudit({ type: 'card-save', cardId: id });
+    this.appendAudit({ type: meta.label ? 'card-grow' : 'card-save', cardId: id });
     return this.getCard(id);
   }
 
