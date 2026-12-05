@@ -88,6 +88,7 @@ function makeAgent(id) {
 }
 
 let routeHandler = null;
+const tools = new Map();
 const hostScope = makeScope();
 const agentsList = [];
 const hostCtx = {
@@ -98,6 +99,9 @@ const hostCtx = {
     return undefined;
   },
   inject(names, fn) {
+    if (names.includes('tools')) {
+      fn({ get: () => ({ register: (definition) => { tools.set(definition.name, definition); return () => {}; } }), effect: () => {} });
+    }
     if (names.includes('webServer')) {
       fn({ get: () => ({ register: (route) => { routeHandler = route.handler; return () => {}; } }), effect: (f) => f() });
     }
@@ -195,6 +199,36 @@ const groupPrompt = sections.get('sess-other').text();
 check('group prompt in that conversation', groupPrompt.includes('同时扮演以下 2 个角色') && groupPrompt.includes('轮流'), groupPrompt.slice(0, 400));
 await action({ action: 'followGlobal', sessionId: 'sess-other' });
 check('followGlobal restores global persona', sections.get('sess-other').text().includes('白鹭') && !sections.get('sess-other').text().includes('渡鸦 是信使'));
+
+
+// Illustration split → avatar crop plan → avatar upload.
+{
+  const { placeholderPng } = await import(join(pluginDir, 'lib', 'png.js'));
+  const imagePath = join(dataDir, 'group.png');
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(imagePath, placeholderPng());
+  const split = await tools.get('persona_split_image').execute({
+    imagePath,
+    background: '海边',
+    characters: [
+      { name: '左边的人', bbox: { x: 0.05, y: 0.1, width: 0.4, height: 0.85 } },
+      { name: '右边的人', bbox: { x: 0.55, y: 0.1, width: 0.4, height: 0.85 } },
+    ],
+  });
+  check('split creates drafts', split.drafts.length === 2);
+  const crops = await fetch(`${base}/api/dsh/persona/avatar-crops`).then((response) => response.json());
+  check('avatar crops planned in pixels', crops.crops.length === 2 && crops.crops[0].crop.size > 100 && crops.crops[0].crop.x < crops.crops[1].crop.x, JSON.stringify(crops));
+  const upload = await fetch(`${base}/api/dsh/persona/avatar?id=${crops.crops[0].cardId}`, {
+    method: 'POST',
+    headers: { 'content-type': 'image/png', 'x-dsh-persona-action': '1' },
+    body: placeholderPng(),
+  }).then((response) => response.json());
+  check('avatar upload sets img avatar', /^img:img-/.test(upload.avatar ?? ''), JSON.stringify(upload));
+  const after = await fetch(`${base}/api/dsh/persona/avatar-crops`).then((response) => response.json());
+  check('cropped draft leaves the pending list', after.crops.length === 1);
+  const rejected = await fetch(`${base}/api/dsh/persona/avatar?id=${crops.crops[1].cardId}`, { method: 'POST', body: 'x' });
+  check('avatar upload needs the action header', rejected.status === 403);
+}
 
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());

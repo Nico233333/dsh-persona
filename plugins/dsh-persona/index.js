@@ -1592,6 +1592,33 @@ async function handleRequest(deps, req, res) {
       }
       return;
     }
+    if (rest === '/avatar-crops' || rest === '/avatar-crops/') {
+      sendJson(res, 200, { ok: true, crops: deps.store.pendingAvatarCrops() });
+      return;
+    }
+    if (rest === '/avatar' || rest === '/avatar/') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      if (req.headers[ACTION_HEADER] !== '1') {
+        sendJson(res, 403, { ok: false, error: 'missing-action-header' });
+        return;
+      }
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id)) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      try {
+        const bytes = await readBodyBytes(req, 4 * 1024 * 1024);
+        const avatar = deps.store.setAvatarImage(id, new Uint8Array(bytes));
+        sendJson(res, 200, { ok: true, avatar });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: 'avatar-failed', message: String(error?.message ?? error) });
+      }
+      return;
+    }
     if (rest === '/image' || rest === '/image/') {
       const id = url.searchParams.get('id') ?? '';
       try {

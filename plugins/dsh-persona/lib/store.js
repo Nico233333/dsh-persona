@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { CARD_FORMAT_VERSION, joinGreetings, normalizeOptions, parseCard, serializeCard, slugify, splitGreetings } from './cards.js';
 import { embedPngText, extractPngCardText, isPng, placeholderPng } from './png.js';
+import { avatarCrop, imageSize } from './image.js';
 
 const MAX_RAW_BYTES = 200 * 1024;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -1199,6 +1200,63 @@ export class PersonaStore {
     };
     this.writeJson(join(this.splitsDir, `${id}.json`), record);
     return id;
+  }
+
+  /**
+   * Characters split out of an illustration that still have no avatar, with
+   * the square to crop from the source image (pixels). The Client draws the
+   * crop and sends it back through {@link setAvatarImage}.
+   * @returns {Array<{ cardId: string, name: string, draft: boolean, imageId: string, crop: { x: number, y: number, size: number } }>}
+   */
+  pendingAvatarCrops() {
+    const out = [];
+    let files = [];
+    try {
+      files = readdirSync(this.splitsDir).filter((name) => name.endsWith('.json'));
+    } catch {
+      return out;
+    }
+    for (const file of files) {
+      const plan = this.readJson(join(this.splitsDir, file), null);
+      if (plan === null || typeof plan.imageId !== 'string') continue;
+      let size = null;
+      try {
+        size = imageSize(this.readImage(plan.imageId).data);
+      } catch {
+        size = null;
+      }
+      if (size === null) continue;
+      for (const character of Array.isArray(plan.characters) ? plan.characters : []) {
+        const cardId = clampString(character?.draftId);
+        if (!/^[A-Za-z0-9_-]{1,80}$/.test(cardId)) continue;
+        const draft = this.hasDraft(cardId);
+        const card = draft ? this.getDraft(cardId) : this.getCard(cardId);
+        if (card === null || clampString(card.avatar).length > 0) continue;
+        const crop = avatarCrop(character.bbox, size.width, size.height);
+        if (crop === null) continue;
+        out.push({ cardId, name: card.name, draft, imageId: plan.imageId, crop });
+      }
+    }
+    return out.slice(0, 48);
+  }
+
+  /**
+   * Store an avatar image (PNG/JPEG/WebP) for one card or draft.
+   * @param {string} cardId
+   * @param {Uint8Array} data
+   * @returns {string} the new `img:` avatar reference.
+   */
+  setAvatarImage(cardId, data) {
+    if (imageSize(data) === null) throw new Error('不是可识别的图片');
+    const draft = this.hasDraft(cardId);
+    if (!draft && !this.hasPersona(cardId)) throw new Error(`卡片不存在: ${cardId}`);
+    const kind = isPng(data) ? 'png' : data[0] === 0xff ? 'jpg' : 'webp';
+    const saved = this.saveImage({ data, filename: `avatar.${kind}` });
+    const avatar = `img:${saved.id}`;
+    if (draft) this.updateDraft(cardId, { avatar });
+    else this.updateCard(cardId, { avatar });
+    this.appendAudit({ type: 'avatar-crop', cardId });
+    return avatar;
   }
 
   /**

@@ -313,6 +313,73 @@ window.__ModuleLoader__.load({
       return h('span', { style: { font, fontSize: 12, color } }, state.toast.message);
     }
 
+    /** @type {Set<string>} cards whose avatar crop was already attempted in this page load */
+    const cropAttempted = new Set();
+
+    /**
+     * Crop and upload pending split avatars.
+     * @param {() => boolean} [stillWanted] stops early when the page unmounts.
+     * @returns {Promise<number>} how many avatars were saved.
+     */
+    async function cropPendingAvatars(stillWanted = () => true) {
+      let crops = [];
+      try {
+        const response = await fetch(`${API}/avatar-crops`, { cache: 'no-store', credentials: 'same-origin' });
+        const data = await response.json();
+        crops = Array.isArray(data?.crops) ? data.crops : [];
+      } catch {
+        return 0;
+      }
+      let done = 0;
+      for (const item of crops) {
+        if (!stillWanted()) break;
+        if (cropAttempted.has(item.cardId)) continue;
+        cropAttempted.add(item.cardId);
+        try {
+          const blob = await cropImage(`${API}/image?id=${encodeURIComponent(item.imageId)}`, item.crop, 256);
+          if (blob === null) continue;
+          const response = await fetch(`${API}/avatar?id=${encodeURIComponent(item.cardId)}`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'image/png', [ACTION_HEADER]: '1' },
+            body: blob,
+          });
+          if (response.ok) done += 1;
+        } catch {
+          /* an avatar is optional: leave the initials circle */
+        }
+      }
+      return done;
+    }
+
+    /**
+     * Draw one square region of an image into a PNG.
+     * @param {string} url same-origin image URL.
+     * @param {{ x: number, y: number, size: number }} crop pixel square.
+     * @param {number} target output edge in pixels.
+     * @returns {Promise<Blob|null>}
+     */
+    async function cropImage(url, crop, target) {
+      const image = new Image();
+      image.decoding = 'async';
+      image.src = url;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('image load timeout')), 15000);
+        image.onload = () => { clearTimeout(timer); resolve(); };
+        image.onerror = () => { clearTimeout(timer); reject(new Error('image load failed')); };
+        if (image.complete && image.naturalWidth > 0) { clearTimeout(timer); resolve(); }
+      });
+      const canvas = document.createElement('canvas');
+      const edge = Math.max(32, Math.min(target, crop.size));
+      canvas.width = edge;
+      canvas.height = edge;
+      const context = canvas.getContext('2d');
+      if (context === null || context === undefined) return null;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(image, crop.x, crop.y, crop.size, crop.size, 0, 0, edge, edge);
+      return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob ?? null), 'image/png'));
+    }
+
     /**
      * Trigger a same-origin card download through the Host export route.
      * @param {{ id: string, name?: string }} card
@@ -885,6 +952,19 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         void loadState(null);
       }, []);
+
+      // Characters split out of an illustration get a head-and-shoulders avatar
+      // cropped from their bounding box. The Host plans the square; the browser
+      // decodes and crops (any stored format), then uploads a PNG.
+      const draftCount = state.data?.drafts?.length ?? 0;
+      const cardCount = state.data?.cards?.length ?? 0;
+      React.useEffect(() => {
+        let alive = true;
+        void cropPendingAvatars(() => alive).then((done) => {
+          if (alive && done > 0) void loadState(null);
+        });
+        return () => { alive = false; };
+      }, [draftCount, cardCount]);
 
       // Multi-window consistency: re-read global state while the page is visible.
       React.useEffect(() => {
