@@ -104,6 +104,10 @@ const fakeLlm = {
     yield { type: 'text-delta', text: String(llmReply(request.system, prompt) ?? '') };
   },
 };
+const fakeWeb = {
+  async search() { return { content: '祀是岁之第十三代理人。', sources: [{ url: 'https://wiki.example/si', title: '祀 - wiki', summary: '岁之代理人' }] }; },
+  async fetch() { return { statusCode: 200, body: { kind: 'text', content: '祀，岁之第十三代理人，掌管时间。' } }; },
+};
 const forks = [];
 const fakeController = {
   async fork(request) {
@@ -118,6 +122,7 @@ const hostCtx = {
     if (name === 'agents') return { list: () => agentsList, get: (id) => agentsList.find((agent) => agent.id === id) };
     if (name === 'llm') return llmReply === null ? undefined : fakeLlm;
     if (name === 'sessionController') return fakeController;
+    if (name === 'web' && llmReply !== null) return fakeWeb;
     if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'fake-1' }) };
     return undefined;
   },
@@ -276,6 +281,28 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   const broken = await action({ action: 'createFromIdea', idea: '随便' });
   check('createFromIdea reports an unparsable reply', broken.ok === false && /解析/.test(broken.message ?? ''), JSON.stringify(broken));
   await action({ action: 'deleteDraft', cardId: created.createdDraftId });
+  llmReply = null;
+}
+
+// Web enrichment survives fenced, cut-off model JSON and explains failures.
+{
+  const thin = await action({ action: 'createCard', card: { name: '祀（岁之第十三代理人）', sections: { identity: '岁之代理人。', examples: '{{user}}: 你好\n{{char}}: 嗯。'.repeat(200) } } });
+  const thinId = thin.createdCardId;
+  await action({ action: 'saveCard', cardId: thinId, card: { name: '祀（岁之第十三代理人）', sections: { identity: '岁之代理人。' } } });
+  await fetch(`${base}/api/dsh/persona/action`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-persona-action': '1' }, body: JSON.stringify({ action: 'enrichCard', cardId: thinId, work: '明日方舟' }) });
+  llmReply = (system) => (system.includes('设定补全器')
+    ? '```json\n{"sections":{"personality":"淡漠，\n惜字如金。"},"lore":[{"title":"岁","keys":["岁"],"content":"岁之代理人共十三位。（来源：https://wiki.example/si）"},{"title":"截断的条目","content":"写到一半'
+    : '{}');
+  const enriched = await action({ action: 'enrichCard', cardId: thinId, work: '明日方舟' });
+  check('enrichment parses fenced, cut-off JSON', enriched.ok !== false && enriched.enrichment?.added?.includes('personality'), JSON.stringify(enriched).slice(0, 300));
+  const enrichCall = llmCalls.filter((call) => call.system.includes('设定补全器')).at(-1);
+  check('enrichment leaves examples out of the prompt', enrichCall !== undefined && !enrichCall.prompt.includes('{{user}}: 你好'));
+  llmReply = (system) => (system.includes('设定补全器') ? '抱歉，我无法完成。' : '{}');
+  const before = llmCalls.length;
+  const failed = await action({ action: 'enrichCard', cardId: thinId, work: '明日方舟' });
+  check('unusable reply is retried once', llmCalls.length - before === 2);
+  check('failure message is readable', failed.ok === false && failed.reason === 'ai-invalid' && failed.message.includes('卡片没有被改动'), JSON.stringify(failed));
+  await action({ action: 'deleteCard', cardId: thinId });
   llmReply = null;
 }
 

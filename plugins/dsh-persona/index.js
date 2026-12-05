@@ -642,16 +642,76 @@ function conversationStory(deps, conversation) {
 function parseJsonLoose(text) {
   const trimmed = String(text ?? '').trim();
   if (trimmed.length === 0) return null;
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  // A fenced block, closed or not (a reply cut by the output limit loses its
+  // closing fence).
+  const fenced = /```(?:json)?\s*([\s\S]*?)(?:```|$)/i.exec(trimmed);
   const candidate = fenced === null ? trimmed : fenced[1].trim();
   const start = candidate.indexOf('{');
+  if (start === -1) return null;
   const end = candidate.lastIndexOf('}');
-  if (start === -1 || end <= start) return null;
-  try {
-    return JSON.parse(candidate.slice(start, end + 1));
-  } catch {
-    return null;
+  const tryParse = (value) => {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed !== null && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  if (end > start) {
+    const direct = tryParse(candidate.slice(start, end + 1));
+    if (direct !== null) return direct;
   }
+  return tryParse(repairJson(candidate.slice(start)));
+}
+
+/**
+ * Repair the usual ways a model's JSON breaks: raw newlines or tabs inside
+ * strings, trailing commas, and a reply cut off mid-way (close the open
+ * string, drop a dangling key or comma, close every open bracket).
+ * @param {string} text JSON text starting at its first `{`.
+ * @returns {string}
+ */
+export function repairJson(text) {
+  let out = '';
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (inString) {
+      if (escaped) { out += char; escaped = false; continue; }
+      if (char === '\\') { out += char; escaped = true; continue; }
+      if (char === '"') { out += char; inString = false; continue; }
+      if (char === '\n') { out += '\\n'; continue; }
+      if (char === '\r') continue;
+      if (char === '\t') { out += '\\t'; continue; }
+      out += char;
+      continue;
+    }
+    if (char === '"') { inString = true; out += char; continue; }
+    if (char === '{' || char === '[') { stack.push(char === '{' ? '}' : ']'); out += char; continue; }
+    if (char === '}' || char === ']') {
+      out = out.replace(/,\s*$/, '');
+      if (stack.length > 0) stack.pop();
+      out += char;
+      if (stack.length === 0) return out;
+      continue;
+    }
+    out += char;
+  }
+  // Cut off: finish the open string, then drop whatever cannot stand alone.
+  if (escaped) out = out.slice(0, -1);
+  if (inString) out += '"';
+  out = out.replace(/,\s*$/, '')
+    .replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*$/, '')
+    .replace(/:\s*$/, ': null')
+    .replace(/,\s*$/, '');
+  // Inside an object, a lone trailing string is a key without its value.
+  if (stack.at(-1) === '}') out = out.replace(/([,{])\s*"(?:[^"\\]|\\.)*"\s*$/, (match, lead) => (lead === '{' ? '{' : ''));
+  while (stack.length > 0) {
+    out = out.replace(/,\s*$/, '');
+    out += stack.pop();
+  }
+  return out;
 }
 
 /**
@@ -916,6 +976,20 @@ export async function aiNormalizeCard(ctx, store, sourceText, meta) {
   return { ok: true, card, hints };
 }
 
+/** Readable text for an enrichment failure reason. @param {string|undefined} reason */
+export function enrichReasonText(reason) {
+  const texts = {
+    'web-unavailable': '联网补全需要 dsh 的联网工具（web），当前环境没有开启',
+    'ai-unavailable': '当前没有可用的默认模型，无法补全',
+    'not-needed': '这张卡的内容已经比较完整，不需要补全',
+    'no-material': '没有搜到可用的资料，换个作品名再试试',
+    'ai-failed': '调用模型失败（可能超时或网络中断），稍后再试',
+    'ai-invalid': '模型两次都没有返回能读懂的结果，稍后再试；卡片没有被改动',
+    'nothing-added': '搜到的资料里没有卡上缺的内容，卡片保持原样',
+  };
+  return texts[reason] ?? `补全失败（${String(reason ?? '未知原因')}）`;
+}
+
 /**
  * One-sentence character creation: expand a short idea ("傲娇的猫娘咖啡店店长")
  * into a complete draft card — sections, two or three greetings, example
@@ -1112,30 +1186,42 @@ export async function aiEnrichCard(ctx, store, card, hints) {
     ...pages.map((page) => `### ${page.title || page.url}\n${page.url}\n${page.text}`),
   ].join('\n').trim();
   if (material.length === 0) return { ok: false, reason: 'no-material' };
+  // Greetings, example dialogue, situations and rules are never enriched and
+  // can be long: leave them out so the reply has room to finish.
+  const digestSections = {};
+  for (const key of ['identity', 'personality', 'style', 'scenario', 'boundaries']) {
+    const value = card.sections?.[key];
+    if (typeof value === 'string' && value.trim().length > 0) digestSections[key] = value.trim().slice(0, 1500);
+  }
   const cardDigest = JSON.stringify({
     name: card.name,
     description: card.description,
-    sections: card.sections,
+    sections: digestSections,
     lore: card.lore.map((entry) => ({ title: entry.title, keys: entry.keys, mode: entry.mode, content: entry.content.slice(0, 400) })),
   }).slice(0, 12000);
   const system = [
     '你是设定补全器。输入：现有角色卡（JSON）+ 网络资料。',
     '任务：只补充卡里缺失或明显不足的部分，不覆盖、不改写已有完整内容；绝不编造网络资料之外的信息。',
-    '输出严格 JSON：{"sections":{"identity":"...","personality":"...","style":"...","boundaries":"...","opening":"..."},"lore":[{"title":"...","keys":["..."],"content":"..."}],"usedSources":["url"],"notes":"一句话"}',
-    'sections 只给需要补的字段；lore 最多 3 条，content 末尾必须写「（来源：url）」；总长度控制在 2000 字以内；只输出 JSON。',
+    '输出严格 JSON：{"sections":{"identity":"...","personality":"...","style":"...","scenario":"...","boundaries":"..."},"lore":[{"title":"...","keys":["..."],"content":"..."}],"usedSources":["url"],"notes":"一句话"}',
+    'sections 只给需要补的字段，每个字段最多 400 字；lore 最多 3 条、每条最多 300 字，content 末尾必须写「（来源：url）」；总长度控制在 1500 字以内；不要复述现有内容；字符串里的换行写成 \\n；只输出 JSON，不要代码块和解释。',
   ].join('\n');
   const prompt = `=== 现有角色卡 ===\n${cardDigest}\n\n=== 网络资料（可能不完整） ===\n${material.slice(0, 18000)}\n\n=== 输出 ===\n只输出 JSON。`;
-  let reply;
-  try {
-    reply = await runLlmText(llm, selection, system, prompt, 3072);
-  } catch {
-    return { ok: false, reason: 'ai-failed' };
+  let parsed = null;
+  let lastError = null;
+  // One retry with a stricter reminder when the reply is not usable JSON.
+  for (let attempt = 0; attempt < 2 && parsed === null; attempt += 1) {
+    const retryNote = attempt === 0 ? '' : '\n\n上一次的输出不是可解析的 JSON。这次更短，只输出一个 JSON 对象。';
+    try {
+      const reply = await runLlmText(llm, selection, system, `${prompt}${retryNote}`, 6144);
+      parsed = parseJsonLoose(reply);
+    } catch (error) {
+      lastError = error;
+    }
   }
-  const parsed = parseJsonLoose(reply);
-  if (parsed === null) return { ok: false, reason: 'ai-invalid' };
+  if (parsed === null) return { ok: false, reason: lastError === null ? 'ai-invalid' : 'ai-failed' };
   const sections = { ...card.sections };
   const added = [];
-  for (const key of ['identity', 'personality', 'style', 'boundaries', 'opening']) {
+  for (const key of ['identity', 'personality', 'style', 'scenario', 'boundaries']) {
     const extra = typeof parsed.sections?.[key] === 'string' ? parsed.sections[key].trim() : '';
     if (extra.length === 0) continue;
     const current = (sections[key] ?? '').trim();
@@ -1688,7 +1774,9 @@ async function applyAction(deps, body) {
         needsSupplement: true,
         searchQueries: [],
       });
-      if (enrichment.ok !== true) return { ok: false, error: 'enrich-failed', message: enrichment.reason ?? '补全失败' };
+      if (enrichment.ok !== true) {
+        return { ok: false, error: 'enrich-failed', reason: enrichment.reason, message: enrichReasonText(enrichment.reason) };
+      }
       resultExtra = { enrichment };
       break;
     }
