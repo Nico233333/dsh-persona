@@ -902,6 +902,55 @@ window.__ModuleLoader__.load({
           '输入与挂载只在登录页发生，任何对话窗口都不提供。'));
     }
 
+    /**
+     * One-sentence character creation. The Host expands the idea into a draft
+     * card; the editor opens on it so nothing is mounted unreviewed.
+     */
+    function IdeaCreator(props) {
+      const { onCreated, compact } = props;
+      const [idea, setIdea] = React.useState('');
+      const [pending, setPending] = React.useState(false);
+      const run = () => {
+        const value = idea.trim();
+        if (value.length === 0 || pending) return;
+        setPending(true);
+        void act('createFromIdea', { idea: value }).then((result) => {
+          setPending(false);
+          if (result === null) {
+            toast(getSnapshot().error ?? '捏人失败', 'error');
+            return;
+          }
+          setIdea('');
+          toast(`已捏好「${result.createdName ?? '新角色'}」，先看看再保存`);
+          onCreated?.(result.createdDraftId);
+        });
+      };
+      return h('div', {
+        style: {
+          display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap',
+          ...(compact ? {} : { padding: 12, border: `1px solid ${COLORS.border}`, borderRadius: 10, background: COLORS.layer }),
+        },
+      },
+      compact ? null : h('span', { style: { font, fontSize: 13, fontWeight: 600, color: COLORS.text } }, '一句话捏人'),
+      h('input', {
+        type: 'text',
+        value: idea,
+        maxLength: 400,
+        disabled: pending,
+        placeholder: '比如：嘴硬心软的猫娘咖啡店店长，怕打雷',
+        'aria-label': '一句话描述角色',
+        onChange: (event) => setIdea(event.target.value),
+        onKeyDown: (event) => { if (event.key === 'Enter') run(); },
+        style: { ...inputStyle(), flex: '1 1 220px', minWidth: 0 },
+      }),
+      h('button', {
+        type: 'button',
+        disabled: pending || idea.trim().length === 0,
+        style: buttonStyle('primary'),
+        onClick: run,
+      }, pending ? '捏人中…' : '捏一个'));
+    }
+
     function LoginHero(props) {
       const { login, loginAt, busy, onLogout, members } = props;
       const others = (Array.isArray(members) ? members : []).filter((member) => member.id !== login?.id);
@@ -1231,6 +1280,7 @@ window.__ModuleLoader__.load({
 
       const cardsToolbar = h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
         h('button', { type: 'button', style: buttonStyle('primary'), onClick: () => setEditing('__new__') }, '＋ 新建'),
+        h(IdeaCreator, { compact: true, onCreated: (draftId) => { if (typeof draftId === 'string') setEditing(draftId); } }),
         h('button', { type: 'button', style: buttonStyle(), onClick: () => fileInputRef.current?.click() }, '导入文件'),
         h('input', {
           ref: fileInputRef,
@@ -1387,6 +1437,7 @@ window.__ModuleLoader__.load({
                   }
                 },
               }),
+              h(IdeaCreator, { onCreated: (draftId) => { if (typeof draftId === 'string') setEditing(draftId); } }),
               h('div', {
                 style: {
                   paddingTop: 12,

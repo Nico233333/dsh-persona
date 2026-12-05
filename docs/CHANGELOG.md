@@ -4,6 +4,13 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] — unreleased
+
+### Added
+- **One-sentence character creation (一句话捏人)**: describe a character in
+  one line; the default model writes a full draft (sections, 2–3 greetings,
+  example dialogue, lore) that opens in the editor for review.
+
 ## [2.1.0] — unreleased
 
 ### Added
