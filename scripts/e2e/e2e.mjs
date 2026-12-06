@@ -455,6 +455,23 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   llmReply = null;
 }
 
+// World books: import SillyTavern world info, bind to a card, inject into the prompt.
+{
+  const stWorld = { name: '雾港', entries: { 0: { key: [], comment: '港口规矩', content: '雾港入夜后禁止点灯。', constant: true } } };
+  const imported = await action({ action: 'importWorldBook', text: JSON.stringify(stWorld), filename: 'fog.json', cardIds: [importedId] });
+  check('world book imports', imported.ok === true && imported.book?.entries.length === 1 && imported.worldBooks?.length === 1, JSON.stringify(imported).slice(0, 300));
+  const bad = await action({ action: 'importWorldBook', text: '{"name":"x"}' });
+  check('non-world JSON is refused', bad.ok === false && bad.error === 'worldbook-import-failed');
+  const prompt = await fetch(`${base}/api/dsh/persona/prompt?sessionId=sess-story`).then((response) => response.json());
+  check('bound world book reaches the prompt', prompt.text.includes('世界设定：雾港') && prompt.text.includes('禁止点灯'), prompt.text.slice(0, 300));
+  check('world book renders in the live system prompt', sections.get('sess-story').text().includes('禁止点灯'));
+  const exported = await fetch(`${base}/api/dsh/persona/worldbook/export?id=${imported.book.id}`).then((response) => response.json());
+  check('world book exports SillyTavern format', exported.entries?.[0]?.constant === true && exported.entries[0].content === '雾港入夜后禁止点灯。');
+  await action({ action: 'saveWorldBook', book: { id: imported.book.id, enabled: false } });
+  check('disabled world book leaves the prompt', !sections.get('sess-story').text().includes('禁止点灯'));
+  await action({ action: 'saveWorldBook', book: { id: imported.book.id, enabled: true } });
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -509,6 +526,15 @@ if (settingsTab !== undefined) {
 check('settings shows user persona', text().includes('你的人设') && text().includes('设定条目扫描范围'), text().slice(0, 400));
 const nameInput = [...window.document.querySelectorAll('input')].find((input) => input.getAttribute('placeholder')?.includes('你的名字'));
 check('user name field is filled from config', nameInput?.value === '旅人', nameInput?.value);
+
+check('world book tab lists the book', await clickText('世界书') && text().includes('雾港') && text().includes('绑定 1 个角色'), text().slice(0, 400));
+{
+  const tile = window.document.querySelector('[data-worldbook]');
+  if (tile !== null) await act(async () => { tile.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle();
+  const body = window.document.querySelector('textarea[aria-label="条目正文"]');
+  check('world book editor shows its entries', body?.value === '雾港入夜后禁止点灯。' && text().includes('导出酒馆格式') && text().includes('绑定的角色'), text().slice(0, 400));
+}
 
 const editOpened = await (async () => {
   const cardsTab = [...window.document.querySelectorAll('button')].find((button) => button.textContent.trim().startsWith('卡片'));

@@ -1649,6 +1649,7 @@ window.__ModuleLoader__.load({
           tabButton('login', '登录'),
           tabButton('cards', `卡片（${cards.length}）`),
           tabButton('drafts', `草稿（${drafts.length}）`),
+          tabButton('worldbooks', '世界书'),
           tabButton('settings', '设置')),
 
           state.error !== null ? errorBox(`读取失败：${state.error}`) : null,
@@ -1793,6 +1794,8 @@ window.__ModuleLoader__.load({
                   });
                 }))))
             : null,
+
+          tab === 'worldbooks' ? h(WorldBookTab, { cards }) : null,
 
           tab === 'settings'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 680 } },
@@ -2175,6 +2178,234 @@ window.__ModuleLoader__.load({
      * Who the user is to this character: overrides the global persona while
      * this card is mounted (a conversation's own identity still wins).
      */
+    /**
+     * Editable lore rows (title, mode, keys, body), shared by the card editor
+     * and the world book editor. Keys are kept as comma-separated text.
+     */
+    function loreRows(lore, patchLore, removeLore) {
+      return lore.map((entry, index) => h('div', {
+        key: index,
+        'data-lore-row': index,
+        style: {
+          border: `1px solid ${COLORS.border}`,
+          borderRadius: 8,
+          padding: 8,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          background: COLORS.layer,
+        },
+      },
+      h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+        h('input', {
+          value: entry.title,
+          placeholder: '条目标题',
+          'aria-label': '条目标题',
+          onChange: (event) => patchLore(index, { title: event.target.value }),
+          style: { ...inputStyle(), width: 'auto', flex: '1 1 160px' },
+        }),
+        h('select', {
+          value: entry.mode,
+          'aria-label': '注入方式',
+          onChange: (event) => patchLore(index, { mode: event.target.value }),
+          style: { ...inputStyle(), width: 'auto', flex: '0 0 116px' },
+        },
+        h('option', { value: 'keyword' }, '关键词命中'),
+        h('option', { value: 'always' }, '每轮常驻'),
+        h('option', { value: 'off' }, '关闭')),
+        h('button', { type: 'button', style: buttonStyle('danger'), onClick: () => removeLore(index) }, '删除')),
+      h('input', {
+        value: entry.keys,
+        placeholder: '触发关键词，用逗号分隔（如：十年，迟到，落款）',
+        'aria-label': '触发关键词',
+        onChange: (event) => patchLore(index, { keys: event.target.value }),
+        style: inputStyle(),
+      }),
+      h('textarea', {
+        value: entry.content,
+        rows: 3,
+        placeholder: '条目正文',
+        'aria-label': '条目正文',
+        onChange: (event) => patchLore(index, { content: event.target.value }),
+        style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
+      })));
+    }
+
+    /** Editor rows → stored world book entries. */
+    function worldDraft(book) {
+      return {
+        ...book,
+        entries: (book.entries ?? []).map((entry) => ({ ...entry, keys: (entry.keys ?? []).join('，') })),
+      };
+    }
+
+    /**
+     * 世界书: lore collections shared by several cards. Each book is on for
+     * every conversation or only for the cards bound to it; entries use the
+     * same keyword rules as card lore. Imports SillyTavern world info JSON.
+     */
+    function WorldBookTab(props) {
+      const { cards } = props;
+      const [books, setBooks] = React.useState(null);
+      const [selected, setSelected] = React.useState(null);
+      const [draft, setDraft] = React.useState(null);
+      const [baseline, setBaseline] = React.useState('');
+      const fileRef = React.useRef(null);
+
+      const reload = async (pick) => {
+        try {
+          const response = await fetch(`${API}/worldbooks`, { cache: 'no-store', credentials: 'same-origin' });
+          const data = await response.json();
+          if (data?.ok !== true) throw new Error(data?.error ?? 'load-failed');
+          setBooks(data.books);
+          const target = data.books.find((book) => book.id === (pick ?? selected)) ?? null;
+          setSelected(target?.id ?? null);
+          const next = target === null ? null : worldDraft(target);
+          setDraft(next);
+          setBaseline(JSON.stringify(next));
+        } catch (caught) {
+          toastError(`世界书加载失败：${String(caught?.message ?? caught)}`);
+          setBooks([]);
+        }
+      };
+      React.useEffect(() => { void reload(); }, []);
+
+      const dirty = draft !== null && JSON.stringify(draft) !== baseline;
+      const choose = (book) => {
+        if (dirty && !window.confirm('当前世界书有未保存的修改，确定切换吗？')) return;
+        setSelected(book.id);
+        const next = worldDraft(book);
+        setDraft(next);
+        setBaseline(JSON.stringify(next));
+      };
+      const create = async () => {
+        if (dirty && !window.confirm('当前世界书有未保存的修改，确定新建吗？')) return;
+        const result = await act('saveWorldBook', { book: { name: '新世界书', scope: 'cards', entries: [] } });
+        if (result?.book) {
+          toast('已新建世界书');
+          await reload(result.book.id);
+        }
+      };
+      const save = async () => {
+        const result = await act('saveWorldBook', {
+          book: {
+            id: draft.id,
+            name: draft.name,
+            description: draft.description,
+            enabled: draft.enabled,
+            scope: draft.scope,
+            cardIds: draft.cardIds,
+            entries: lorePayload(draft.entries),
+          },
+        });
+        if (result?.book) {
+          toast(`已保存「${result.book.name}」`);
+          await reload(result.book.id);
+        }
+      };
+      const remove = async () => {
+        if (!window.confirm(`删除世界书「${draft.name}」？此操作不可恢复。`)) return;
+        const result = await act('deleteWorldBook', { bookId: draft.id });
+        if (result !== null) {
+          toast('已删除世界书');
+          setSelected(null);
+          await reload(null);
+        }
+      };
+      const onImport = async (event) => {
+        const files = Array.from(event.target.files ?? []);
+        event.target.value = '';
+        let last = null;
+        for (const file of files.slice(0, 10)) {
+          const text = await file.text();
+          const result = await act('importWorldBook', { text, filename: file.name });
+          if (result?.book) {
+            last = result.book;
+            toast(`已导入「${result.book.name}」（${result.book.entries.length} 条）`);
+          }
+        }
+        if (last !== null) await reload(last.id);
+      };
+      const patch = (next) => setDraft({ ...draft, ...next });
+      const patchEntry = (index, next) => patch({ entries: draft.entries.map((entry, at) => (at === index ? { ...entry, ...next } : entry)) });
+      const removeEntry = (index) => patch({ entries: draft.entries.filter((_, at) => at !== index) });
+      const addEntry = () => patch({ entries: [...draft.entries, { title: '', keys: '', mode: 'keyword', content: '' }] });
+      const toggleCard = (id) => patch({ cardIds: draft.cardIds.includes(id) ? draft.cardIds.filter((other) => other !== id) : [...draft.cardIds, id] });
+      const scopeLabel = (book) => (book.enabled === false ? '已停用'
+        : book.scope === 'global' ? '所有对话' : `绑定 ${book.cardIds.length} 个角色`);
+
+      if (books === null) return h('div', { style: { font, fontSize: 12, color: COLORS.muted } }, '加载中…');
+      return h('div', { 'data-persona-worldbooks': '', style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: { font, fontSize: 12, color: COLORS.muted, lineHeight: 1.7 } },
+          '世界书是多张卡共用的设定集（地名、势力、规则、历史……）。常驻条目每轮都带，关键词条目在最近对话提到关键词时才带；群聊里只注入一次。可以导入酒馆（SillyTavern）的世界书 JSON。'),
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          h('button', { type: 'button', style: buttonStyle(), onClick: () => void create() }, '＋ 新建世界书'),
+          h('button', { type: 'button', style: buttonStyle('ghost'), onClick: () => fileRef.current?.click() }, '导入酒馆世界书'),
+          h('input', { ref: fileRef, type: 'file', accept: '.json,application/json', multiple: true, style: { display: 'none' }, 'data-worldbook-import': '', onChange: (event) => { void onImport(event); } })),
+        books.length === 0
+          ? h('div', { style: { font, fontSize: 12, color: COLORS.faint } }, '还没有世界书。')
+          : h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            ...books.map((book) => h('button', {
+              key: book.id,
+              type: 'button',
+              'data-worldbook': book.id,
+              onClick: () => choose(book),
+              style: {
+                ...buttonStyle(book.id === selected ? 'primary' : undefined),
+                display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, padding: '6px 10px',
+                opacity: book.enabled === false ? 0.6 : 1,
+              },
+            },
+            h('span', { style: { fontSize: 13 } }, book.name),
+            h('span', { style: { fontSize: 11, opacity: 0.8 } }, `${book.entries.length} 条 · ${scopeLabel(book)}`)))),
+        draft === null
+          ? null
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, borderTop: `1px solid ${COLORS.border}`, paddingTop: 12 } },
+            h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' } },
+              h('div', { style: { flex: '1 1 220px' } }, field('书名', h('input', { value: draft.name, maxLength: 60, 'aria-label': '书名', onChange: (event) => patch({ name: event.target.value }), style: inputStyle() }))),
+              h('div', { style: { flex: '0 0 200px' } }, field('生效范围', h('select', {
+                value: draft.scope,
+                'aria-label': '生效范围',
+                onChange: (event) => patch({ scope: event.target.value }),
+                style: inputStyle(),
+              },
+              h('option', { value: 'cards' }, '只对绑定的角色'),
+              h('option', { value: 'global' }, '所有对话')))),
+              h('label', { style: { font, fontSize: 13, display: 'flex', gap: 6, alignItems: 'center', paddingBottom: 6 } },
+                h('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: (event) => patch({ enabled: event.target.checked }) }),
+                '启用')),
+            field('简介（可选，只给你看）', h('input', { value: draft.description ?? '', maxLength: 300, onChange: (event) => patch({ description: event.target.value }), style: inputStyle() })),
+            draft.scope === 'cards'
+              ? field(`绑定的角色（${draft.cardIds.length}）${draft.cardIds.length === 0 ? ' · 还没绑定，这本书暂时不会生效' : ''}`, cards.length === 0
+                ? h('div', { style: { font, fontSize: 12, color: COLORS.faint } }, '还没有卡片。')
+                : h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                  ...cards.map((card) => h('label', {
+                    key: card.id,
+                    style: {
+                      font, fontSize: 12, display: 'flex', gap: 4, alignItems: 'center',
+                      border: `1px solid ${draft.cardIds.includes(card.id) ? COLORS.accent : COLORS.border}`,
+                      borderRadius: 999, padding: '2px 8px', cursor: 'pointer',
+                    },
+                  },
+                  h('input', { type: 'checkbox', checked: draft.cardIds.includes(card.id), onChange: () => toggleCard(card.id), 'aria-label': `绑定 ${card.name}` }),
+                  card.name))))
+              : null,
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+              h('span', { style: { font, fontSize: 12, color: COLORS.muted } }, `条目（${draft.entries.length}）`),
+              h('div', { style: { flex: '1 1 auto' } }),
+              h('button', { type: 'button', style: buttonStyle('ghost'), onClick: addEntry }, '＋ 添加条目')),
+            ...loreRows(draft.entries, patchEntry, removeEntry),
+            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              h('button', { type: 'button', style: buttonStyle(), disabled: !dirty, onClick: () => void save() }, dirty ? '保存' : '已保存'),
+              h('a', {
+                href: `${API}/worldbook/export?id=${encodeURIComponent(draft.id)}`,
+                download: `${draft.name}.json`,
+                style: { ...buttonStyle('ghost'), textDecoration: 'none', display: 'inline-flex', alignItems: 'center' },
+              }, '导出酒馆格式'),
+              h('div', { style: { flex: '1 1 auto' } }),
+              h('button', { type: 'button', style: buttonStyle('danger'), onClick: () => void remove() }, '删除世界书'))));
+    }
+
     function CardUserFields(props) {
       const { cardId } = props;
       const [value, setValue] = React.useState(null);
@@ -2346,6 +2577,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               card: { name: draft.name, sections: draft.sections, lore: lorePayload(draft.lore), options: draft.options },
+              cardId: isNew ? undefined : cardId,
               userText: simulate,
             }),
           })
@@ -2523,47 +2755,8 @@ window.__ModuleLoader__.load({
               draft.lore.length === 0
                 ? h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
                   '设定条目是可选的：常驻条目每轮注入，关键词条目在最近几轮对话里命中关键词时才注入（范围在设置里调）。')
-                : draft.lore.map((entry, index) => h('div', {
-                  key: index,
-                  style: {
-                    border: `1px solid ${COLORS.border}`,
-                    borderRadius: 8,
-                    padding: 8,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                    background: COLORS.layer,
-                  },
-                },
-                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                  h('input', {
-                    value: entry.title,
-                    placeholder: '条目标题',
-                    onChange: (event) => patchLore(index, { title: event.target.value }),
-                    style: { ...inputStyle(), width: 'auto', flex: '1 1 160px' },
-                  }),
-                  h('select', {
-                    value: entry.mode,
-                    onChange: (event) => patchLore(index, { mode: event.target.value }),
-                    style: { ...inputStyle(), width: 'auto', flex: '0 0 116px' },
-                  },
-                  h('option', { value: 'keyword' }, '关键词命中'),
-                  h('option', { value: 'always' }, '每轮常驻'),
-                  h('option', { value: 'off' }, '关闭')),
-                  h('button', { type: 'button', style: buttonStyle('danger'), onClick: () => removeLore(index) }, '删除')),
-                h('input', {
-                  value: entry.keys,
-                  placeholder: '触发关键词，用逗号分隔（如：十年，迟到，落款）',
-                  onChange: (event) => patchLore(index, { keys: event.target.value }),
-                  style: inputStyle(),
-                }),
-                h('textarea', {
-                  value: entry.content,
-                  rows: 3,
-                  placeholder: '条目正文',
-                  onChange: (event) => patchLore(index, { content: event.target.value }),
-                  style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
-                })))),
+                : loreRows(draft.lore, patchLore, removeLore)),
+
             (Array.isArray(draft.sources) && draft.sources.length > 0)
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, borderTop: `1px solid ${COLORS.border}`, paddingTop: 10 } },
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
