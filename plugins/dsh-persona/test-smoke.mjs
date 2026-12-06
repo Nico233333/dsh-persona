@@ -1015,6 +1015,18 @@ source:
     check('markdown is not read', speakable('## 标题\n- 一项 `code`') === '标题\n一项 code');
   }
 
+  // Memory recall: an old memory the talk touches comes back.
+  {
+    const recallStore = new StoryStore(join(dir, 'recall'));
+    recallStore.addMemories('fox', ['旅人小时候在海边丢过一只风筝'], { sessionId: 'r1' });
+    recallStore.addMemories('fox', Array.from({ length: 20 }, (_, index) => `第${index}件小事：今天喝了第${index}杯茶`), { sessionId: 'r1' });
+    const plain = recallStore.visibleMemories('fox', null, 12).map((item) => item.text);
+    check('without context only recent memories', plain.length === 12 && !plain.some((text) => text.includes('风筝')));
+    const recalled = recallStore.visibleMemories('fox', null, 12, '我们去海边放风筝吧').map((item) => item.text);
+    check('related old memory is recalled', recalled.length === 12 && recalled[0].includes('风筝'), JSON.stringify(recalled));
+    check('one shared word is not enough', !recallStore.visibleMemories('fox', null, 12, '海水很冷').some((item) => item.text.includes('风筝')));
+  }
+
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
