@@ -51,6 +51,8 @@ window.__ModuleLoader__.load({
       })(),
     };
     let inflight = null;
+    /** @type {Map<string, any>} composer actions handed to the chip, per conversation */
+    const composerActions = new Map();
     let layoutApi = null;
     let clientCtx = null;
 
@@ -451,6 +453,9 @@ window.__ModuleLoader__.load({
     function PersonaStatusChip(props) {
       const state = useStore();
       const sessionId = props?.sessionId ?? null;
+      if (typeof sessionId === 'string' && props?.inputActions && typeof props.inputActions.setDraft === 'function') {
+        composerActions.set(sessionId, props.inputActions);
+      }
 
       React.useEffect(() => {
         if (typeof sessionId === 'string') void loadState(sessionId);
@@ -571,6 +576,41 @@ window.__ModuleLoader__.load({
      * memories, the user's identity in this story, the OOC warning with its
      * one-click rewrite, and the branch line with 「从这里分支」.
      */
+    /** 「帮我想一句」: the model drafts the user's next line into the composer. */
+    function SuggestReplyRow(props) {
+      const { sessionId, live } = props;
+      const [hint, setHint] = React.useState('');
+      const [pending, setPending] = React.useState(false);
+      const run = async () => {
+        setPending(true);
+        const result = await act('suggestReply', { sessionId, hint });
+        setPending(false);
+        if (result === null || typeof result.suggestion !== 'string') return;
+        const actions = composerActions.get(sessionId);
+        if (actions !== undefined) {
+          try {
+            actions.setDraft(result.suggestion);
+            closeQuick();
+            toast('已放进输入框，改一改再发');
+            return;
+          } catch { /* fall through to the clipboard */ }
+        }
+        try {
+          await navigator.clipboard.writeText(result.suggestion);
+          toast(`已复制：${result.suggestion.slice(0, 30)}`);
+        } catch {
+          toast(result.suggestion, 'info');
+        }
+      };
+      return h('div', { 'data-persona-suggest': '', style: { display: 'flex', gap: 6, alignItems: 'center' } },
+        h('input', {
+          value: hint, maxLength: 200, placeholder: '想不出怎么接？写个方向（可空），如：道歉、转移话题',
+          'aria-label': '回复方向', onChange: (event) => setHint(event.target.value),
+          style: { ...inputStyle(), fontSize: 12, padding: '4px 8px' },
+        }),
+        h('button', { type: 'button', disabled: pending || !live, style: buttonStyle(), onClick: () => { void run(); } }, pending ? '想一想…' : '帮我想一句'));
+    }
+
     function StoryTab(props) {
       const { sessionId } = props;
       const [story, setStory] = React.useState(null);
@@ -648,6 +688,8 @@ window.__ModuleLoader__.load({
               story.ooc.rewriting ? null : h('button', { type: 'button', disabled: busy || !story.live, style: buttonStyle('primary'), onClick: () => run('rewriteOoc', null, '已请角色按人设重写') }, '按角色重写'),
               h('button', { type: 'button', disabled: busy, style: small, onClick: () => run('dismissOoc') }, '忽略')))
           : null,
+
+        h(SuggestReplyRow, { sessionId, live: story.live }),
 
         story.proactive
           ? h('div', { 'data-persona-proactive': '', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 } },
