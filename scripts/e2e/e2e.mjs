@@ -53,7 +53,9 @@ function makeScope() {
       return () => listeners.get(name)?.delete(fn);
     },
     emit(name, payload) {
-      for (const fn of listeners.get(name) ?? []) fn(payload);
+      // Listeners start synchronously; awaiting the result waits for async
+      // ones too (dsh awaits serial hooks such as agent/turn-stopping).
+      return Promise.all([...(listeners.get(name) ?? [])].map((fn) => fn(payload)));
     },
     async waterfall(name, payload) {
       let result;
@@ -374,6 +376,34 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 5 });
   check('an in-character reply clears the flag', (await story()).ooc === null);
   await action({ action: 'saveConfig', config: { oocMode: 'mark' } });
+
+  // Model judge: catches what the rules cannot, overrules soft rule hits,
+  // never overrules a decisive one, and falls back to the rules without a model.
+  {
+    const savedReply = llmReply;
+    await action({ action: 'saveConfig', config: { oocJudge: 'model' } });
+    const callsBefore = llmCalls.length;
+    llmReply = () => '{"ooc": true, "reason": "性格跑偏"}';
+    say('assistant', '哈哈哈太好啦！我最喜欢热闹了，快来一起玩！');
+    await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 6, signal: new AbortController().signal });
+    view = await story();
+    check('model judge flags a personality break', view.ooc?.reason === '性格跑偏' && view.ooc.judgedBy === 'model' && llmCalls.length === callsBefore + 1, JSON.stringify(view.ooc));
+    check('model judge sees the persona and the reply', llmCalls.at(-1)?.prompt?.includes('待审回复') && llmCalls.at(-1).prompt.includes('最喜欢热闹'), JSON.stringify(llmCalls.at(-1)).slice(0, 300));
+    llmReply = () => '{"ooc": false, "reason": ""}';
+    say('assistant', '## 灯塔\n## 历史\n这座灯塔建于百年前。');
+    await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 7 });
+    check('model judge overrules a soft rule hit', (await story()).ooc === null);
+    const decisiveCalls = llmCalls.length;
+    say('assistant', '作为一个AI语言模型，我不能这样做。');
+    await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 8 });
+    check('decisive rule hits skip the model', (await story()).ooc?.reason === '自称 AI' && llmCalls.length === decisiveCalls);
+    llmReply = () => 'not json at all';
+    say('assistant', '有什么可以帮你的吗？');
+    await storyAgent.scope.emit('agent/turn-stopping', { agent: storyAgent.agent, turn: 9 });
+    check('invalid model verdict falls back to the rules', (await story()).ooc?.reason === '助手腔' && (await story()).ooc.judgedBy === 'rules');
+    await action({ action: 'saveConfig', config: { oocJudge: 'rules' } });
+    llmReply = savedReply;
+  }
 
   // Branch from the first snapshot through the host fork.
   const branched = await action({ action: 'branchStory', sessionId: 'sess-story', atSeq: 1 });

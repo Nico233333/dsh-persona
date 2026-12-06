@@ -631,7 +631,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
         story.ooc
           ? h('div', { style: { padding: '8px 10px', borderRadius: 6, background: 'rgba(247,144,9,0.1)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 } },
-            h('span', null, story.ooc.rewriting ? `已请角色重写上一条回复（${story.ooc.reason}）。` : `上一条回复可能出戏：${story.ooc.reason}。`),
+            h('span', null, `${story.ooc.rewriting ? `已请角色重写上一条回复（${story.ooc.reason}）。` : `上一条回复可能出戏：${story.ooc.reason}。`}${story.ooc.judgedBy === 'model' ? '（模型判定）' : ''}`),
             h('div', { style: { display: 'flex', gap: 6 } },
               story.ooc.rewriting ? null : h('button', { type: 'button', disabled: busy || !story.live, style: buttonStyle('primary'), onClick: () => run('rewriteOoc', null, '已请角色按人设重写') }, '按角色重写'),
               h('button', { type: 'button', disabled: busy, style: small, onClick: () => run('dismissOoc') }, '忽略')))
@@ -1534,6 +1534,7 @@ window.__ModuleLoader__.load({
             storyKeeper: configValue.storyKeeper !== false,
             storyEvery: Number.isFinite(Number(configValue.storyEvery)) ? Number(configValue.storyEvery) : 3,
             oocMode: ['off', 'mark', 'auto'].includes(configValue.oocMode) ? configValue.oocMode : 'mark',
+            oocJudge: configValue.oocJudge === 'model' ? 'model' : 'rules',
             growth: configValue.growth !== false,
           },
         }).then((result) => {
@@ -1877,8 +1878,23 @@ window.__ModuleLoader__.load({
                   h('option', { value: 'mark' }, '标记，由我决定是否重写'),
                   h('option', { value: 'auto' }, '自动让角色重写一次'),
                   h('option', { value: 'off' }, '关闭'))),
+                configValue.oocMode === 'off'
+                  ? null
+                  : h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+                    '判定方式',
+                    h('select', {
+                      value: configValue.oocJudge ?? 'rules',
+                      'aria-label': '出戏判定方式',
+                      onChange: (event) => setConfigDraft({ ...configValue, oocJudge: event.target.value }),
+                      style: { ...inputStyle(), width: 'auto' },
+                    },
+                    h('option', { value: 'rules' }, '本地规则（快，不花额度）'),
+                    h('option', { value: 'model' }, '模型精查（更准，每轮多一次调用）'))),
                 h('div', { style: { font, fontSize: 11, color: COLORS.faint } },
-                  '出戏检测在每轮结束时本地检查（自称 AI、助手腔、文档格式、替你说话），不额外调用模型。重写是追加一条新回复，出戏的那条仍留在记录里；想彻底替换，用回复下方的「分支」。')),
+                  configValue.oocJudge === 'model'
+                    ? '模型精查：每轮结束时让当前模型对照人设（身份、性格、语气、禁忌）审一遍回复，能抓到性格跑偏这类规则看不出的出戏；每轮多一次短调用，回合结束会晚一两秒；模型不可用时自动退回本地规则。'
+                    : '本地规则在每轮结束时检查（自称 AI、助手腔、文档格式、替你说话），不额外调用模型；性格跑偏这类出戏要开「模型精查」才能发现。',
+                  ' 重写是追加一条新回复，出戏的那条仍留在记录里；想彻底替换，用回复下方的「分支」。')),
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '注入预算'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
