@@ -105,6 +105,13 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   再加上剧情记录员记下的头衔；
 - **时间线**：`cardTimeline()` 合并版本（可恢复）、成长建议、记忆，按时间倒序。
 
+### 世界书
+
+`WorldBookStore.booksFor(cardIds)` 给出对挂载角色生效的书（启用、有条目，且 `scope: global` 或绑定了其中一张卡）。
+渲染时作为 `options.worldBooks` 传给 `renderPersona` / `renderGroup`：每本书按 `selectLore` 同样规则选条目，
+常驻条目进「世界设定：书名（所有角色共享的背景）」，关键词命中的进「（与当前话题相关）」；群聊里放在共享部分只注入一次；
+预算紧张时关键词部分和卡片关键词条目一起先丢。导入 `fromSillyTavernWorld()`（`entries` 对象或数组），导出 `toSillyTavernWorld()`。
+
 ## 状态与文件
 
 ```
@@ -123,7 +130,8 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
 ├── stories/          每个对话的剧情 <sessionId>.json（最多 500 个，旧的先删）
 ├── memories/         每个角色的记忆 <cardId>.json（最多 80 条，置顶的不淘汰）
 ├── proposals/        每个角色的成长建议 <cardId>.json
-└── card-users.json   你在每个角色面前的身份
+├── card-users.json   你在每个角色面前的身份
+└── worldbooks/       世界书 <wb-id>.json（lib/worldbook.js）：{name, enabled, scope: global|cards, cardIds, entries}
 ```
 
 卡片是单个 Markdown 文件，YAML frontmatter 存元数据（`version: 2`，`options.examples` /

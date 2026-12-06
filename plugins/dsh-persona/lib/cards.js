@@ -420,12 +420,13 @@ export function renderPersona(card, options = {}) {
   const macros = { user: cleanName(options.userName) || '用户', char: cleanName(card.name) || '角色' };
   const parts = cardParts(card, options, macros, { level: 2, firstTurnText: '这是本对话的第一轮。请以下面这段开场白作为你的第一条回复，保持原意与语气，可以自然衔接用户的第一句话：' });
   const core = [...parts.core, ...userPart(options, macros, 2), ...summaryPart(options, macros, 2), ...parts.story];
+  const world = worldPart(options, macros, 2);
   const head = [`<persona id="${escapeAttribute(card.id)}" name="${escapeAttribute(card.name)}">`, RENDER_HEADER, ''];
   return fitToBudget(head, [
-    [core, parts.loreAlways, parts.loreKeyword, parts.examples, parts.opening, parts.reminder],
-    [core, parts.loreAlways, parts.loreKeyword, parts.opening, parts.reminder],
-    [core, parts.loreAlways, parts.opening, parts.reminder],
-    [core, parts.loreAlways, parts.reminder],
+    [core, world.always, parts.loreAlways, world.keyword, parts.loreKeyword, parts.examples, parts.opening, parts.reminder],
+    [core, world.always, parts.loreAlways, world.keyword, parts.loreKeyword, parts.opening, parts.reminder],
+    [core, world.always, parts.loreAlways, parts.opening, parts.reminder],
+    [core, world.always, parts.loreAlways, parts.reminder],
   ], options.maxChars);
 }
 
@@ -485,7 +486,8 @@ export function renderGroup(cards, options = {}) {
     return { title: [`## 角色：${escapeText(names[index], macros)}`, ''], ...parts };
   });
   const userBlock = userPart(options, { user, char: names[0] }, 2);
-  const pick = (keys) => [...userBlock, ...per.flatMap((member) => [
+  const world = worldPart(options, { user, char: names[0] }, 2);
+  const pick = (keys) => [...userBlock, ...world.always, ...(keys.includes('loreKeyword') ? world.keyword : []), ...per.flatMap((member) => [
     ...member.title,
     ...keys.flatMap((key) => member[key]),
     ...member.story,
@@ -517,6 +519,32 @@ function userPart(options, macros, level) {
   if (userPersona.length > 0) lines.push(userPersona);
   if (titles.length > 0) lines.push(`在剧情中获得的身份/头衔：${titles.join('、')}`);
   return [`${'#'.repeat(level)} 对话对象（用户扮演的角色）`, escapeText(lines.join('\n'), macros), ''];
+}
+
+/**
+ * Shared world books (世界书): one block per book, split into always-on
+ * entries and the keyword entries the recent text triggered, so the budget can
+ * drop keyword hits first. Rendered once even in a group chat.
+ */
+function worldPart(options, macros, level) {
+  const books = Array.isArray(options.worldBooks) ? options.worldBooks : [];
+  const h2 = '#'.repeat(level);
+  const h3 = '#'.repeat(level + 1);
+  const esc = (text) => escapeText(text, macros);
+  const always = [];
+  const keyword = [];
+  for (const book of books) {
+    if (book === null || typeof book !== 'object') continue;
+    const name = esc(String(book.name ?? '世界书').trim());
+    const blocks = { always: [], keyword: [] };
+    for (const entry of selectLore(book.entries, options.userText)) {
+      if (typeof entry?.content !== 'string' || entry.content.trim().length === 0) continue;
+      blocks[entry.mode === 'always' ? 'always' : 'keyword'].push(`${h3} ${esc(String(entry.title ?? '条目').trim())}`, esc(entry.content.trim()), '');
+    }
+    if (blocks.always.length > 0) always.push(`${h2} 世界设定：${name}（所有角色共享的背景）`, '', ...blocks.always);
+    if (blocks.keyword.length > 0) keyword.push(`${h2} 世界设定：${name}（与当前话题相关）`, '', ...blocks.keyword);
+  }
+  return { always, keyword };
 }
 
 /** The running plot summary (前情提要), shared by every member. */

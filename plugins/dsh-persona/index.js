@@ -15,6 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
+import { WorldBookStore, fromSillyTavernWorld, isWorldBookId, toSillyTavernWorld } from './lib/worldbook.js';
 import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
 import {
@@ -583,6 +584,14 @@ function buildState(deps, sessionId) {
     recent: store.readAudit(20),
     cards: cards.map((card) => cardSummary(card, stats)),
     drafts: store.listDrafts().filter((draft) => draft.broken !== true).map(draftSummary),
+    worldBooks: (deps.worlds?.list() ?? []).map((book) => ({
+      id: book.id,
+      name: book.name,
+      enabled: book.enabled,
+      scope: book.scope,
+      cardIds: book.cardIds,
+      entries: book.entries.length,
+    })),
   };
 }
 
@@ -1704,6 +1713,7 @@ async function applyAction(deps, body) {
         if (!store.hasPersona(id)) continue;
         store.deleteCard(id);
         deps.stories?.forgetCard(id);
+        deps.worlds?.forgetCard(id);
         deleted += 1;
       }
       resultExtra = { deleted };
@@ -1809,6 +1819,42 @@ async function applyAction(deps, body) {
       if (cardId === undefined || !store.hasPersona(cardId)) return { ok: false, error: 'card-not-found' };
       store.deleteCard(cardId);
       deps.stories?.forgetCard(cardId);
+      deps.worlds?.forgetCard(cardId);
+      break;
+    }
+    case 'saveWorldBook': {
+      if (deps.worlds === undefined) return { ok: false, error: 'worldbooks-unavailable' };
+      const input = body.book !== null && typeof body.book === 'object' ? body.book : null;
+      if (input === null) return { ok: false, error: 'worldbook-required' };
+      if (input.id !== undefined && !isWorldBookId(input.id)) return { ok: false, error: 'invalid-worldbook-id' };
+      try {
+        resultExtra = { book: deps.worlds.save(input) };
+      } catch (error) {
+        return { ok: false, error: 'worldbook-save-failed', message: String(error?.message ?? error) };
+      }
+      break;
+    }
+    case 'deleteWorldBook': {
+      if (deps.worlds === undefined || !isWorldBookId(body.bookId)) return { ok: false, error: 'invalid-worldbook-id' };
+      deps.worlds.remove(body.bookId);
+      break;
+    }
+    case 'importWorldBook': {
+      if (deps.worlds === undefined) return { ok: false, error: 'worldbooks-unavailable' };
+      let parsed;
+      try {
+        parsed = JSON.parse(String(body.text ?? ''));
+      } catch {
+        return { ok: false, error: 'worldbook-import-failed', message: '不是有效的 JSON 文件' };
+      }
+      const book = fromSillyTavernWorld(parsed, typeof body.filename === 'string' ? body.filename : '');
+      if (book === null) return { ok: false, error: 'worldbook-import-failed', message: '没有找到世界书条目（需要酒馆世界书 JSON，或带 character_book 的角色卡）' };
+      const cardIds = Array.isArray(body.cardIds) ? body.cardIds.filter(isSafeCardId) : [];
+      try {
+        resultExtra = { book: deps.worlds.save({ ...book, cardIds, scope: body.scope === 'global' ? 'global' : 'cards' }) };
+      } catch (error) {
+        return { ok: false, error: 'worldbook-import-failed', message: String(error?.message ?? error) };
+      }
       break;
     }
     case 'importCards': {
@@ -1964,7 +2010,7 @@ function normalizeCardInput(input) {
  * @param {string} [userText] optional simulated user message for keyword lore.
  * @param {number} [maxChars] rendered-size budget from the live config.
  */
-export function renderPreviewCard(input, userText, maxChars, config = {}) {
+export function renderPreviewCard(input, userText, maxChars, config = {}, worldBooks = []) {
   const sections = {};
   for (const key of SECTION_KEYS) {
     const value = input?.sections?.[key];
@@ -1990,7 +2036,7 @@ export function renderPreviewCard(input, userText, maxChars, config = {}) {
     lore,
   };
   const simulated = typeof userText === 'string' && userText.trim().length > 0 ? userText : undefined;
-  const text = renderPersona(card, renderOptionsFor(card, config, { userText: simulated, maxChars }));
+  const text = renderPersona(card, renderOptionsFor(card, config, { userText: simulated, maxChars, worldBooks }));
   return {
     text,
     chars: text.length,
@@ -2043,6 +2089,29 @@ async function handleRequest(deps, req, res) {
       });
       return;
     }
+    if (rest === '/worldbooks' || rest === '/worldbooks/') {
+      sendJson(res, 200, { ok: true, books: deps.worlds?.list() ?? [] });
+      return;
+    }
+    if (rest === '/worldbook/export' || rest === '/worldbook/export/') {
+      const id = url.searchParams.get('id') ?? '';
+      const book = isWorldBookId(id) ? deps.worlds?.get(id) ?? null : null;
+      if (book === null) {
+        sendJson(res, 404, { ok: false, error: 'worldbook-not-found' });
+        return;
+      }
+      const body = Buffer.from(`${JSON.stringify(toSillyTavernWorld(book), null, 2)}\n`, 'utf8');
+      const filename = encodeURIComponent(`${book.name}.json`);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Content-Disposition': `attachment; filename="worldbook.json"; filename*=UTF-8''${filename}`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(body);
+      return;
+    }
     if (rest === '/memories' || rest === '/memories/') {
       const id = url.searchParams.get('id') ?? '';
       if (!isSafeCardId(id)) {
@@ -2064,7 +2133,10 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 200, { ok: true, text: '', effective: null });
         return;
       }
-      const options = renderOptionsFor(cards[0], deps.store.config(), deps.stories === undefined ? {} : storyOptions(deps, sessionId, cards));
+      const options = renderOptionsFor(cards[0], deps.store.config(), {
+        worldBooks: deps.worlds?.booksFor(cards.map((card) => card.id)) ?? [],
+        ...(deps.stories === undefined ? {} : storyOptions(deps, sessionId, cards)),
+      });
       const text = cards.length > 1
         ? renderGroup(cards, { ...options, groupMode: effective.groupMode })
         : renderPersona(cards[0], options);
@@ -2082,7 +2154,7 @@ async function handleRequest(deps, req, res) {
         sendJson(res, 404, { ok: false, error: 'card-not-found' });
         return;
       }
-      const text = renderPersona(card, renderOptionsFor(card, deps.store.config()));
+      const text = renderPersona(card, renderOptionsFor(card, deps.store.config(), { worldBooks: deps.worlds?.booksFor([card.id]) ?? [] }));
       sendJson(res, 200, {
         ok: true,
         card: publicCard(card),
@@ -2149,6 +2221,7 @@ async function handleRequest(deps, req, res) {
           typeof body.userText === 'string' ? body.userText : undefined,
           deps.store.config().maxRenderedChars,
           deps.store.config(),
+          deps.worlds?.booksFor(isSafeCardId(body.cardId) ? [body.cardId] : []) ?? [],
         ),
       });
       return;
@@ -2418,6 +2491,7 @@ function renderSaveDraft(result) {
 export function apply(ctx) {
   const store = new PersonaStore();
   const stories = new StoryStore(store.root);
+  const worlds = new WorldBookStore(store.root);
   const logger = ctx.logger ?? console;
   /** @type {Set<string>} sessionId:personaId pairs whose `once` examples were already injected */
   const examplesSeen = new Set();
@@ -2453,6 +2527,7 @@ export function apply(ctx) {
       userText: conversation.recentText,
       firstTurn: conversation.firstTurn,
       greetingSeed: sessionId,
+      worldBooks: worlds.booksFor(cards.map((item) => item.id)),
       ...storyOptions({ store, stories }, sessionId, cards, conversation.recentText),
     });
     if (!group) return renderPersona(card, options);
@@ -2829,6 +2904,7 @@ export function apply(ctx) {
                 ctx,
                 store,
                 stories,
+                worlds,
                 storyRuntime,
                 logger,
                 isAttached: (id) => agentDisposers.has(id),

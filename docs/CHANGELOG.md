@@ -4,6 +4,11 @@ All notable changes to **dsh-persona**. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **世界书**：多张卡共用的设定集（地名、势力、规则、历史……），在人格页新增「世界书」页管理。每本书可设为「所有对话」或「只对绑定的角色」生效；条目与卡片设定条目同规则（常驻 / 关键词命中 / 关闭），群聊里只注入一次；预算紧张时先丢关键词条目。可导入酒馆（SillyTavern）世界书 JSON（也认带 `character_book` 的角色卡），也能导出回酒馆格式。编辑器预览会带上这张卡适用的世界书。
+
 ## [2.2.1] — 2026-12-05
 
 ### Fixed

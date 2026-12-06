@@ -10,6 +10,7 @@ import { repairJson, enrichReasonText, renderPreviewCard, aiSplitCard, aiNormali
 import { extractDocxText } from './lib/docx.js';
 import { StoryStore, activeSituation, conditionVars, detectOoc, evalCondition, normalizeState, parseConditions, parseSituations } from './lib/story.js';
 import { extractDocument } from './lib/ingest.js';
+import { WorldBookStore, fromSillyTavernWorld, toSillyTavernWorld } from './lib/worldbook.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
 let failures = 0;
@@ -936,6 +937,45 @@ source:
   check('repair cut-off after key', JSON.stringify(roundTrip('{"sections":{"style":"冷"},"lore":[{"title":"岁","content"')) === '{"sections":{"style":"冷"},"lore":[{"title":"岁"}]}', repairJson('{"sections":{"style":"冷"},"lore":[{"title":"岁","content"'));
   check('repair ignores trailing prose', roundTrip('{"a":1} 以上是结果')?.a === 1);
   check('readable enrich reasons', enrichReasonText('ai-invalid').includes('卡片没有被改动') && enrichReasonText('weird').includes('weird'));
+
+  // World books: shared lore, SillyTavern world info import/export, rendering.
+  {
+    const stWorld = {
+      name: '星海',
+      entries: {
+        1: { uid: 1, key: ['帝国'], comment: '银河帝国', content: '帝国统治着内环星系。', order: 20 },
+        0: { uid: 0, key: [], comment: '基调', content: '这是一个硬科幻世界，没有魔法。', constant: true, order: 10 },
+        2: { uid: 2, key: ['禁书'], comment: '废弃', content: '不该出现', disable: true },
+        3: { uid: 3, key: ['空'], content: '' },
+      },
+    };
+    const imported = fromSillyTavernWorld(stWorld, 'x.json');
+    check('ST world info imports in order', imported !== null && imported.name === '星海'
+      && imported.entries.map((entry) => `${entry.title}:${entry.mode}`).join() === '基调:always,银河帝国:keyword,废弃:off', JSON.stringify(imported?.entries));
+    check('ST world info round-trips', fromSillyTavernWorld(toSillyTavernWorld(imported))?.entries.map((entry) => entry.mode).join() === 'always,keyword,off');
+    check('character_book counts as world info', fromSillyTavernWorld({ data: { character_book: { entries: [{ keys: ['钥'], content: '钥匙在井底' }] } } })?.entries[0].keys[0] === '钥');
+    check('non-world JSON is rejected', fromSillyTavernWorld({ name: 'x' }) === null);
+    const worlds = new WorldBookStore(join(dir, 'worlds'));
+    const bound = worlds.save({ ...imported, cardIds: ['heron'], scope: 'cards' });
+    const global = worlds.save({ name: '通用', scope: 'global', entries: [{ title: '天气', content: '一直在下雨。' }] });
+    worlds.save({ name: '关掉的', scope: 'global', enabled: false, entries: [{ title: 'x', content: '不该出现' }] });
+    check('books for a bound card', worlds.booksFor(['heron']).map((book) => book.name).sort().join() === '星海,通用');
+    check('books for an unbound card', worlds.booksFor(['other']).map((book) => book.name).join() === '通用');
+    worlds.forgetCard('heron');
+    check('forgetting a card unbinds it', worlds.get(bound.id).cardIds.length === 0 && worlds.booksFor(['heron']).length === 1);
+    const updated = worlds.save({ id: global.id, name: '通用2' });
+    check('saving by id keeps entries', updated.id === global.id && updated.entries.length === 1 && worlds.list().length === 3);
+    worlds.remove(global.id);
+    check('remove a book', worlds.get(global.id) === null);
+    const worldCard = { id: 'wc', name: '舰长', sections: { identity: '星舰舰长' }, lore: [] };
+    const books = [imported];
+    const quiet = renderPersona(worldCard, { worldBooks: books, userText: '今天吃什么' });
+    check('world always entry renders, keyword waits', quiet.includes('## 世界设定：星海') && quiet.includes('没有魔法') && !quiet.includes('内环星系') && !quiet.includes('不该出现'), quiet);
+    const hit = renderPersona(worldCard, { worldBooks: books, userText: '帝国的舰队来了' });
+    check('world keyword entry renders on hit', hit.includes('内环星系') && hit.includes('与当前话题相关'));
+    const groupText = renderGroup([worldCard, { id: 'wc2', name: '大副', sections: { identity: '大副' } }], { worldBooks: books, userText: '帝国' });
+    check('group renders the world once', groupText.split('没有魔法').length === 2 && groupText.includes('内环星系'), groupText);
+  }
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 } finally {
