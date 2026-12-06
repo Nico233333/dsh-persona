@@ -30,6 +30,7 @@ const MAX_GROUP_MEMBERS = 6;
 /** How a group chat picks who speaks: the model decides, or members take turns. */
 export const GROUP_MODES = ['natural', 'round'];
 export const OOC_MODES = ['off', 'mark', 'auto'];
+export const OOC_JUDGES = ['rules', 'model'];
 const MAX_HISTORY = 30;
 
 /** @param {unknown} value @returns {string[]} unique, safe card ids, capped. */
@@ -324,6 +325,7 @@ export class PersonaStore {
       storyKeeper: raw.storyKeeper !== false,
       storyEvery: Number.isFinite(raw.storyEvery) ? Math.min(20, Math.max(1, Math.round(raw.storyEvery))) : 3,
       oocMode: OOC_MODES.includes(raw.oocMode) ? raw.oocMode : 'mark',
+      oocJudge: OOC_JUDGES.includes(raw.oocJudge) ? raw.oocJudge : 'rules',
       growth: raw.growth !== false,
     };
   }
@@ -353,6 +355,7 @@ export class PersonaStore {
         ? Math.min(20, Math.max(1, Math.round(patch.storyEvery)))
         : current.storyEvery,
       oocMode: OOC_MODES.includes(patch?.oocMode) ? patch.oocMode : current.oocMode,
+      oocJudge: OOC_JUDGES.includes(patch?.oocJudge) ? patch.oocJudge : current.oocJudge,
       growth: typeof patch?.growth === 'boolean' ? patch.growth : current.growth,
     };
     this.writeJson(join(this.root, 'config.json'), next);

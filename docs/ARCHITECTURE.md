@@ -85,7 +85,9 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   状态（好感/信任 0–100，心情，地点，情境，自定义变量）、新记忆、你获得的头衔；
 - **渲染**：`storyOptions()` 把这些交给 `renderPersona` / `renderGroup`，在身份与性格之后输出
   「对话对象」「前情提要」「当前状态」「记得的事」「当前情境」「此刻生效的表现」；
-- **出戏**：`agent/turn-stopping`（serial，回合关闭前）对最后一条回复跑本地规则 `detectOoc()`。
+- **出戏**：`agent/turn-stopping`（serial，回合关闭前，dsh 会 await）对最后一条回复跑本地规则 `detectOoc()`。
+  `oocJudge: model` 时再调 `aiJudgeOoc()`（人设摘要 + 回复 + 规则初判，120 token、25 秒超时、跟随回合的 abort signal），
+  模型的结论为准；「自称 AI」「拒绝扮演」这类确定的规则命中不再问模型；模型不可用或回复不是 JSON 时退回规则结果。
   标记模式只写 `story.ooc`；自动模式用 `agent.steer()` 追加一条重写请求，每回合最多一次。
   dsh 没有给插件删除或替换消息的接口，所以出戏的那条回复会留在记录里，重写是新的一条；
 - **分支**：插件用 Host 的 `sessionController.fork({ sessionId, atSeq })` 在回溯点分支，

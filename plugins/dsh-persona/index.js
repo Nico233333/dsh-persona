@@ -732,10 +732,14 @@ export function repairJson(text) {
  * @param {number} maxTokens output budget.
  * @returns {Promise<string>}
  */
-async function runLlmText(llm, selection, system, prompt, maxTokens, temperature = 0.2) {
+async function runLlmText(llm, selection, system, prompt, maxTokens, temperature = 0.2, options = {}) {
   let text = '';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 180000);
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 180000);
+  const outer = options.signal;
+  const onAbort = () => controller.abort();
+  if (outer?.aborted === true) controller.abort();
+  else outer?.addEventListener?.('abort', onAbort, { once: true });
   try {
     for await (const chunk of llm.stream({
       provider: selection.provider,
@@ -750,8 +754,55 @@ async function runLlmText(llm, selection, system, prompt, maxTokens, temperature
     }
   } finally {
     clearTimeout(timer);
+    outer?.removeEventListener?.('abort', onAbort);
   }
   return text;
+}
+
+/**
+ * Ask the current model whether a reply broke character, judged against the
+ * mounted cards' identity, personality, style and boundaries. The local rule
+ * result is passed as a hint; the model has the final word. Bounded: a short
+ * reply budget and a 25 s timeout, and it honors the turn's abort signal.
+ * @param {any} ctx Host context.
+ * @param {Array<Record<string, any>>} cards mounted cards.
+ * @param {string} replyText the reply under review.
+ * @param {{ userName?: string, ruleHint?: string|null, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ ok: boolean, ooc?: boolean, reason?: string, message?: string }>}
+ */
+const DECISIVE_OOC = new Set(['自称 AI', '拒绝扮演']);
+
+export async function aiJudgeOoc(ctx, cards, replyText, options = {}) {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: 'no-model' };
+  }
+  const digest = cards.map((card) => {
+    const sections = card.sections ?? {};
+    const pick = (key) => String(sections[key] ?? '').trim().slice(0, 600);
+    return [`【${card.name}】`, `身份：${pick('identity')}`, `性格：${pick('personality')}`, `语言风格：${pick('style')}`, `禁忌：${pick('boundaries')}`]
+      .filter((line) => !/：$/.test(line)).join('\n');
+  }).join('\n\n');
+  const user = String(options.userName ?? '').trim() || '用户';
+  const system = [
+    '你是角色扮演的审校。判断下面这条回复是否「出戏」。只输出 JSON：{"ooc": true|false, "reason": "不超过 12 个字"}。',
+    '算出戏：自称 AI/模型/助手；跳出角色解释、道歉或谈论设定；性格、语气与人设明显矛盾；违反禁忌；替用户说话、行动或做决定；写成说明文档或列表报告。',
+    '不算出戏：轻微的风格波动；剧情需要的情绪变化；角色在剧情里撒谎或隐瞒。拿不准时判 false。',
+  ].join('\n');
+  const hint = typeof options.ruleHint === 'string' && options.ruleHint.length > 0 ? `\n本地规则的初判（仅供参考，可能误报）：${options.ruleHint}` : '';
+  const prompt = `=== 人设 ===\n${digest.slice(0, 4000)}\n\n用户扮演的角色叫「${user}」。${hint}\n\n=== 待审回复 ===\n${String(replyText ?? '').slice(0, 3000)}\n\n=== 输出 ===\n只输出 JSON。`;
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, prompt, 120, 0, { signal: options.signal, timeoutMs: 25000 });
+  } catch (error) {
+    return { ok: false, message: String(error?.message ?? error) };
+  }
+  const parsed = parseJsonLoose(reply);
+  if (parsed === null || typeof parsed.ooc !== 'boolean') return { ok: false, message: 'ai-invalid' };
+  const reason = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 24) : '';
+  return { ok: true, ooc: parsed.ooc, reason: parsed.ooc ? reason || '偏离人设' : '' };
 }
 
 /**
@@ -2604,7 +2655,7 @@ export function apply(ctx) {
      * character. 「标记」 flags it for the one-click rewrite; 「自动」 also steers
      * one rewrite request into this turn.
      */
-    checkOoc(agent, turn) {
+    async checkOoc(agent, turn, signal) {
       const sessionId = agent?.id;
       if (typeof sessionId !== 'string' || !isSafeSessionId(sessionId)) return;
       const config = store.config();
@@ -2618,7 +2669,20 @@ export function apply(ctx) {
       if (oocChecked.get(sessionId) === replyKey) return;
       oocChecked.set(sessionId, replyKey);
       const user = storyOptions({ store, stories }, sessionId, cards).userName;
-      const reason = detectOoc(reply.text, { userName: user });
+      let reason = detectOoc(reply.text, { userName: user });
+      let judgedBy = 'rules';
+      // Self-identifying as an AI or refusing to play is unambiguous; every
+      // other verdict (including a clean rule pass) goes to the model judge.
+      if (config.oocJudge === 'model' && !DECISIVE_OOC.has(reason)) {
+        const judged = await aiJudgeOoc(ctx, cards, reply.text, { userName: user, ruleHint: reason, signal });
+        if (judged.ok === true) {
+          reason = judged.ooc ? judged.reason : null;
+          judgedBy = 'model';
+        } else {
+          logger.debug?.(`dsh-persona: model OOC check unavailable (${judged.message}); using the local rules`);
+        }
+      }
+      if (signal?.aborted === true) return;
       if (reason === null) {
         if (stories.has(sessionId) && stories.get(sessionId).ooc !== null) stories.update(sessionId, (story) => { story.ooc = null; });
         return;
@@ -2626,7 +2690,7 @@ export function apply(ctx) {
       const turnKey = `${sessionId}:${String(turn)}`;
       const auto = config.oocMode === 'auto' && !autoRewritten.has(turnKey) && typeof agent.steer === 'function';
       stories.update(sessionId, (story) => {
-        story.ooc = { reason, at: new Date().toISOString(), replies: facts.replies, messageId: reply.id, rewriting: auto };
+        story.ooc = { reason, at: new Date().toISOString(), replies: facts.replies, messageId: reply.id, rewriting: auto, judgedBy };
       });
       if (auto) {
         autoRewritten.add(turnKey);
@@ -2725,7 +2789,7 @@ export function apply(ctx) {
         snapshots: story.snapshots.map((entry) => ({ seq: entry.seq, replies: entry.replies, at: entry.at, summary: head(entry.summary) })).reverse(),
         parent: parent === null ? null : { sessionId: parent.sessionId, summary: head(parent.summary) },
         children: children.map((entry) => ({ sessionId: entry.sessionId, summary: head(entry.summary), forkedAt: entry.forkedFrom?.replies ?? null, updatedAt: entry.updatedAt })),
-        config: { memory: config.memory, storyKeeper: config.storyKeeper, storyEvery: config.storyEvery, oocMode: config.oocMode, growth: config.growth },
+        config: { memory: config.memory, storyKeeper: config.storyKeeper, storyEvery: config.storyEvery, oocMode: config.oocMode, oocJudge: config.oocJudge, growth: config.growth },
       };
     },
   };
@@ -2796,9 +2860,11 @@ export function apply(ctx) {
             logger.warn?.(`dsh-persona: story snapshot failed: ${String(error?.message ?? error)}`);
           }
         });
-        const stoppingDispose = agent.ctx.on('agent/turn-stopping', (payload) => {
+        // Serial and awaited by the loop: with the model judge on, the turn
+        // ends after the (bounded) check so an auto rewrite can still steer.
+        const stoppingDispose = agent.ctx.on('agent/turn-stopping', async (payload) => {
           try {
-            storyRuntime.checkOoc(agent, payload?.turn);
+            await storyRuntime.checkOoc(agent, payload?.turn, payload?.signal);
           } catch (error) {
             logger.warn?.(`dsh-persona: OOC check failed: ${String(error?.message ?? error)}`);
           }
