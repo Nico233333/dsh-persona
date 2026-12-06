@@ -567,6 +567,27 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   check('portrait can become the avatar', avatarCard.card.avatar === items[0].image);
 }
 
+// Share package: card + avatar + portraits + bound world books, in one file.
+{
+  const shared = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=share`);
+  const pkg = await shared.json();
+  check('share package exports everything', shared.status === 200 && pkg.format === 'dsh-persona-share' && pkg.card?.data?.name === '白鹭'
+    && pkg.portraits.length === 2 && pkg.worldBooks.length === 1 && pkg.avatar?.data?.length > 0, JSON.stringify({ ...pkg, card: undefined, portraits: pkg.portraits?.length, avatar: !!pkg.avatar }).slice(0, 300));
+  check('share package leaves out private data', !JSON.stringify(pkg).includes('阿青送过一封信') && !JSON.stringify(pkg).includes('小邮差') && !JSON.stringify(pkg).includes('每周来送一次信'));
+  const response = await fetch(`${base}/api/dsh/persona/import-file?filename=heron.persona.json&ai=0`, {
+    method: 'POST', headers: { 'x-dsh-persona-action': '1' }, body: JSON.stringify(pkg),
+  }).then((result) => result.json());
+  const newId = response.imported?.id;
+  check('share package imports as a new card', response.ok === true && newId !== undefined && newId !== importedId && response.imported.portraits === 2 && response.imported.worldBooks === 1, JSON.stringify(response.imported));
+  const portraitsBack = await fetch(`${base}/api/dsh/persona/portraits?id=${newId}`).then((result) => result.json());
+  const books = await fetch(`${base}/api/dsh/persona/worldbooks`).then((result) => result.json());
+  check('imported portraits and world book belong to the new card', portraitsBack.items.length === 2 && portraitsBack.items[0].label === '开心'
+    && books.books.some((book) => book.name === '雾港' && book.cardIds.length === 1 && book.cardIds[0] === newId));
+  await action({ action: 'deleteCard', cardId: newId });
+  const after = await fetch(`${base}/api/dsh/persona/worldbooks`).then((result) => result.json());
+  check('deleting the copy unbinds its world book', after.books.filter((book) => book.name === '雾港' && book.cardIds.length === 0).length === 1);
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
