@@ -6,6 +6,8 @@ All notable changes to **dsh-persona**. The format follows
 
 ## [Unreleased]
 
+## [2.4.0] — 2026-12-06
+
 ### Added
 - **帮我想一句**：对话「剧情」面板里，想不出怎么接时点一下，当前模型按你在这段剧情里的身份写好你的下一句，直接放进输入框（可先写个方向，如「道歉」「转移话题」）；改一改再发。
 
