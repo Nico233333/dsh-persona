@@ -59,6 +59,19 @@
       },
       "versions": [
         {
+          "version": "2.4.0",
+          "publishTimestamp": 1796565485,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Nico233333/dsh-persona",
+            "commit": "1b86dcadacb35d41f1742b467460402dd7988ecf",
+            "path": "plugins/dsh-persona"
+          },
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
+        },
+        {
           "version": "2.3.0",
           "publishTimestamp": 1796565139,
           "source": {
