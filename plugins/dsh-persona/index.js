@@ -368,7 +368,7 @@ export function storyOptions(deps, sessionId, cards, recentText) {
       .map((rule) => rule.text);
     perCard[card.id] = {
       state: recorded === null ? null : { ...recorded, affectionLabel: affectionLabel(recorded.affection) },
-      memories: config.memory ? stories.visibleMemories(card.id, story).map((item) => item.text) : [],
+      memories: config.memory ? stories.visibleMemories(card.id, story, 12, recentText).map((item) => item.text) : [],
       situation: situation === null ? null : { title: situation.title, content: situation.content },
       conditions,
     };

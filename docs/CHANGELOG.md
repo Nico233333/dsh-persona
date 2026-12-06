@@ -6,6 +6,9 @@ All notable changes to **dsh-persona**. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **记忆按话题想起**：注入角色记忆时，除了置顶和最近的记忆，还会把最近对话提到的旧记忆找回来（最多占三分之一名额），聊到很久以前的事角色也能接上。
+
 ## [2.3.0] — 2026-12-06
 
 ### Added

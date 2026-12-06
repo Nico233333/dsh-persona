@@ -254,6 +254,42 @@ export function detectOoc(text, context = {}) {
   return null;
 }
 
+/** Words of a text for loose matching: CJK bigrams and lowercase latin words. */
+function matchTerms(text) {
+  const terms = new Set();
+  const value = String(text ?? '').toLowerCase();
+  for (const run of value.match(/[\u4e00-\u9fff]+/gu) ?? []) {
+    for (let index = 0; index + 2 <= run.length; index += 1) terms.add(run.slice(index, index + 2));
+  }
+  for (const word of value.match(/[a-z0-9]{3,}/g) ?? []) terms.add(word);
+  return terms;
+}
+
+const RECALL_STOP = new Set(['一个', '我们', '你们', '他们', '什么', '没有', '自己', '这个', '那个', '知道', '时候', '喜欢']);
+
+/**
+ * Older memories that the recent conversation mentions, best first: the
+ * number of shared terms, at least two (or one rare-looking latin word).
+ * @param {Array<{ text: string }>} items
+ * @param {string} recentText
+ * @param {number} limit
+ */
+export function recallMemories(items, recentText, limit) {
+  if (limit <= 0 || !Array.isArray(items) || items.length === 0) return [];
+  const recent = matchTerms(recentText);
+  if (recent.size === 0) return [];
+  return items
+    .map((item, index) => {
+      let score = 0;
+      for (const term of matchTerms(item.text)) if (recent.has(term) && !RECALL_STOP.has(term)) score += /^[a-z0-9]+$/.test(term) ? 2 : 1;
+      return { item, index, score };
+    })
+    .filter((entry) => entry.score >= 2)
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .slice(0, limit)
+    .map((entry) => entry.item);
+}
+
 /** The rewrite request steered into the conversation after an OOC reply. */
 export function rewriteInstruction(names, reason) {
   const who = names.length > 0 ? `「${names.join('」「')}」` : '角色';
@@ -580,13 +616,19 @@ export class StoryStore {
    * @param {Record<string, any>|null} story
    * @param {number} [limit]
    */
-  visibleMemories(cardId, story, limit = 12) {
+  visibleMemories(cardId, story, limit = 12, recentText = '') {
     const cutoff = story?.memoryCutoff ?? null;
     const items = this.memories(cardId).filter((item) => cutoff === null
       || item.sessionId !== cutoff.sessionId || item.replies <= cutoff.replies);
     const pinned = items.filter((item) => item.pinned);
     const rest = items.filter((item) => !item.pinned);
-    return [...pinned, ...rest.slice(-Math.max(0, limit - pinned.length))].slice(0, Math.max(limit, pinned.length));
+    const room = Math.max(0, limit - pinned.length);
+    // Recall: older memories the current talk touches get up to a third of
+    // the room; the rest goes to the most recent ones.
+    const recalled = recallMemories(rest.slice(0, Math.max(0, rest.length - room)), recentText, Math.floor(room / 3));
+    const recent = rest.filter((item) => !recalled.includes(item)).slice(-(room - recalled.length));
+    const chosen = new Set([...recalled, ...recent]);
+    return [...pinned, ...rest.filter((item) => chosen.has(item))].slice(0, Math.max(limit, pinned.length));
   }
 
   // ---------------------------------------------------------- proposals
