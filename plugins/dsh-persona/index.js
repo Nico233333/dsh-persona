@@ -15,6 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
+import { PortraitStore, pickExpression, speakerText } from './lib/portraits.js';
 import { WorldBookStore, fromSillyTavernWorld, isWorldBookId, toSillyTavernWorld } from './lib/worldbook.js';
 import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
 import { extractDocument, htmlToText } from './lib/ingest.js';
@@ -627,12 +628,28 @@ function conversationMount(store, byId, sessionId) {
  * @param {ReturnType<typeof conversationMount>} conversation
  */
 function conversationStory(deps, conversation) {
-  if (conversation === null || deps.stories === undefined || !deps.stories.has(conversation.sessionId)) return conversation;
+  if (conversation === null) return conversation;
+  if (deps.stories === undefined || !deps.stories.has(conversation.sessionId)) {
+    const portraits = conversation.members.flatMap((member) => {
+      const first = deps.portraits?.list(member.id)?.[0];
+      return first === undefined ? [] : [{ cardId: member.id, name: member.name, label: first.label, image: first.image }];
+    });
+    return { ...conversation, portraits };
+  }
   const story = deps.stories.get(conversation.sessionId);
   const first = conversation.members[0];
   const state = first === undefined ? undefined : story.states[first.id];
+  const portraits = [];
+  for (const member of conversation.members) {
+    const items = deps.portraits?.list(member.id) ?? [];
+    if (items.length === 0) continue;
+    const chosen = items.find((item) => item.id === story.expressions[member.id])
+      ?? pickExpression(items, { mood: story.states[member.id]?.mood ?? '' });
+    portraits.push({ cardId: member.id, name: member.name, label: chosen.label, image: chosen.image });
+  }
   return {
     ...conversation,
+    portraits,
     story: {
       affection: state?.affection ?? null,
       trust: state?.trust ?? null,
@@ -1765,6 +1782,7 @@ async function applyAction(deps, body) {
         store.deleteCard(id);
         deps.stories?.forgetCard(id);
         deps.worlds?.forgetCard(id);
+        deps.portraits?.forgetCard(id);
         deleted += 1;
       }
       resultExtra = { deleted };
@@ -1871,6 +1889,19 @@ async function applyAction(deps, body) {
       store.deleteCard(cardId);
       deps.stories?.forgetCard(cardId);
       deps.worlds?.forgetCard(cardId);
+      deps.portraits?.forgetCard(cardId);
+      break;
+    }
+    case 'savePortraits': {
+      if (cardId === undefined || !store.hasPersona(cardId) || deps.portraits === undefined) return { ok: false, error: 'card-not-found' };
+      resultExtra = { items: deps.portraits.save(cardId, Array.isArray(body.items) ? body.items : []) };
+      break;
+    }
+    case 'useAvatarFromPortrait': {
+      if (cardId === undefined || !store.hasPersona(cardId) || deps.portraits === undefined) return { ok: false, error: 'card-not-found' };
+      const item = deps.portraits.list(cardId).find((candidate) => candidate.id === body.portraitId);
+      if (item === undefined) return { ok: false, error: 'portrait-not-found' };
+      store.updateCard(cardId, { avatar: item.image });
       break;
     }
     case 'saveWorldBook': {
@@ -2330,6 +2361,30 @@ async function handleRequest(deps, req, res) {
       sendJson(res, 200, { ok: true, crops: deps.store.pendingAvatarCrops() });
       return;
     }
+    if (rest === '/portraits' || rest === '/portraits/') {
+      const id = url.searchParams.get('id') ?? '';
+      if (!isSafeCardId(id) || deps.portraits === undefined) {
+        sendJson(res, 400, { ok: false, error: 'invalid-card-id' });
+        return;
+      }
+      if (req.method === 'POST') {
+        if (req.headers[ACTION_HEADER] !== '1') {
+          sendJson(res, 403, { ok: false, error: 'missing-action-header' });
+          return;
+        }
+        try {
+          const bytes = await readBodyBytes(req, 8 * 1024 * 1024);
+          const image = deps.store.savePortraitImage(id, new Uint8Array(bytes));
+          const label = String(url.searchParams.get('label') ?? '').trim().slice(0, 20) || '默认';
+          sendJson(res, 200, { ok: true, items: deps.portraits.add(id, { label, image }) });
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: 'portrait-failed', message: String(error?.message ?? error) });
+        }
+        return;
+      }
+      sendJson(res, 200, { ok: true, items: deps.portraits.list(id) });
+      return;
+    }
     if (rest === '/avatar' || rest === '/avatar/') {
       if (req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
@@ -2543,6 +2598,7 @@ export function apply(ctx) {
   const store = new PersonaStore();
   const stories = new StoryStore(store.root);
   const worlds = new WorldBookStore(store.root);
+  const portraits = new PortraitStore(store.root);
   const logger = ctx.logger ?? console;
   /** @type {Set<string>} sessionId:personaId pairs whose `once` examples were already injected */
   const examplesSeen = new Set();
@@ -2640,6 +2696,7 @@ export function apply(ctx) {
       const facts = turnFacts(agent);
       if (facts.replies === 0) return;
       const story = stories.recordTurn(sessionId, facts);
+      storyRuntime.updateExpressions(sessionId, cards, facts.lastReply?.text ?? '');
       const config = store.config();
       if (config.storyKeeper && facts.replies - story.keptAt >= config.storyEvery && !keeping.has(sessionId)) {
         void storyRuntime.keep(sessionId).then((result) => {
@@ -2655,6 +2712,21 @@ export function apply(ctx) {
      * character. 「标记」 flags it for the one-click rewrite; 「自动」 also steers
      * one rewrite request into this turn.
      */
+    /** Switch each member's portrait to the expression its latest lines suggest. */
+    updateExpressions(sessionId, cards, replyText) {
+      const names = cards.map((card) => card.name);
+      const next = {};
+      for (const card of cards) {
+        const items = portraits.list(card.id);
+        if (items.length < 2) continue;
+        const own = cards.length > 1 ? speakerText(replyText, names, card.name) : replyText;
+        const mood = stories.has(sessionId) ? stories.get(sessionId).states[card.id]?.mood ?? '' : '';
+        next[card.id] = pickExpression(items, { replyText: own, mood }).id;
+      }
+      if (Object.keys(next).length === 0) return;
+      stories.update(sessionId, (story) => { story.expressions = { ...story.expressions, ...next }; });
+    },
+
     async checkOoc(agent, turn, signal) {
       const sessionId = agent?.id;
       if (typeof sessionId !== 'string' || !isSafeSessionId(sessionId)) return;
@@ -2971,6 +3043,7 @@ export function apply(ctx) {
                 store,
                 stories,
                 worlds,
+                portraits,
                 storyRuntime,
                 logger,
                 isAttached: (id) => agentDisposers.has(id),

@@ -43,6 +43,12 @@ window.__ModuleLoader__.load({
       // otherwise erase both.
       chatSessionId: null,
       conversations: {},
+      // Composer chips currently on screen: the portrait overlay only shows
+      // while a conversation is open.
+      chips: 0,
+      portraitHidden: (() => {
+        try { return window.localStorage?.getItem('dsh-persona:portrait-hidden') === '1'; } catch { return false; }
+      })(),
     };
     let inflight = null;
     let layoutApi = null;
@@ -450,6 +456,11 @@ window.__ModuleLoader__.load({
         if (typeof sessionId === 'string') void loadState(sessionId);
       }, [sessionId]);
 
+      React.useEffect(() => {
+        patch({ chips: snapshot.chips + 1 });
+        return () => patch({ chips: Math.max(0, snapshot.chips - 1) });
+      }, []);
+
       // Other windows can mount a different persona at any time; keep the chip
       // eventually consistent without a page reload.
       React.useEffect(() => {
@@ -500,7 +511,8 @@ window.__ModuleLoader__.load({
           opacity: state.loading && data === null ? 0.6 : 1,
         },
       },
-      avatarCircle(inherited === false ? '禁' : login?.name ?? '空', 18),
+      avatarCircle(inherited === false ? '禁' : login?.name ?? '空', 18,
+        inherited === false ? '' : (conversation?.portraits?.[0]?.image ?? login?.avatar ?? '')),
       h('span', {
         style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, minWidth: 0, maxWidth: 140 },
       }, label),
@@ -747,6 +759,60 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
     // Quick mount/unmount panel (opened from the composer chip)
     // ---------------------------------------------------------------------
+
+    /**
+     * 立绘: the mounted characters' current expressions, floating above the
+     * composer while a conversation is open. Never blocks clicks except on its
+     * own hide/show control.
+     */
+    function PortraitOverlay() {
+      const state = useStore();
+      const sessionId = state.chatSessionId;
+      const conversation = typeof sessionId === 'string' ? state.conversations[sessionId] ?? null : null;
+      const portraits = Array.isArray(conversation?.portraits) ? conversation.portraits.slice(0, 3) : [];
+      const visible = state.chips > 0 && portraits.length > 0;
+      React.useEffect(() => {
+        if (!visible || state.portraitHidden || typeof sessionId !== 'string') return undefined;
+        const timer = setInterval(() => {
+          if (document.visibilityState === 'visible' && !snapshot.loading) void loadState(sessionId);
+        }, 8000);
+        return () => clearInterval(timer);
+      }, [visible, state.portraitHidden, sessionId]);
+      if (!visible) return null;
+      const setHidden = (hidden) => {
+        try { window.localStorage?.setItem('dsh-persona:portrait-hidden', hidden ? '1' : '0'); } catch { /* private mode */ }
+        patch({ portraitHidden: hidden });
+      };
+      const wrap = { position: 'fixed', right: 24, bottom: 120, zIndex: 30, pointerEvents: 'none', display: 'flex', alignItems: 'flex-end', gap: 8 };
+      if (state.portraitHidden) {
+        return h('div', { style: wrap },
+          h('button', { type: 'button', 'data-persona-portrait-show': '', style: { ...buttonStyle(), pointerEvents: 'auto', background: COLORS.surface, fontSize: 12 }, onClick: () => setHidden(false) }, '显示立绘'));
+      }
+      const width = portraits.length === 1 ? 170 : 120;
+      return h('div', { style: wrap, 'data-persona-portraits': '' },
+        ...portraits.map((portrait) => h('figure', {
+          key: portrait.cardId,
+          style: { margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 },
+        },
+        h('img', {
+          src: `${API}/image?id=${encodeURIComponent(String(portrait.image).replace(/^img:/, ''))}`,
+          alt: `${portrait.name}（${portrait.label}）`,
+          title: `${portrait.name} · ${portrait.label}`,
+          style: {
+            width, maxHeight: 280, objectFit: 'contain', borderRadius: 10,
+            filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.18))', transition: 'opacity 0.25s',
+          },
+        }),
+        h('figcaption', { style: { font, fontSize: 11, color: COLORS.muted, background: COLORS.surface, borderRadius: 999, padding: '1px 8px', border: `1px solid ${COLORS.border}` } },
+          portraits.length > 1 ? `${portrait.name.split(/[（(]/u)[0]} · ${portrait.label}` : portrait.label))),
+        h('button', {
+          type: 'button',
+          title: '隐藏立绘',
+          'aria-label': '隐藏立绘',
+          onClick: () => setHidden(true),
+          style: { ...buttonStyle(), pointerEvents: 'auto', alignSelf: 'flex-start', padding: '0 6px', background: COLORS.surface, fontSize: 12 },
+        }, '×'));
+    }
 
     function QuickMountPanel() {
       const state = useStore();
@@ -2422,6 +2488,99 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', style: buttonStyle('danger'), onClick: () => void remove() }, '删除世界书'))));
     }
 
+    /**
+     * 立绘 editor: one image per expression. The label picks preset trigger
+     * words (开心/生气/难过/害羞/惊讶/平静); custom words override them.
+     */
+    function PortraitFields(props) {
+      const { cardId } = props;
+      const [items, setItems] = React.useState(null);
+      const [saved, setSaved] = React.useState('[]');
+      const [uploading, setUploading] = React.useState(false);
+      const fileRef = React.useRef(null);
+      const load = (list) => {
+        const rows = list.map((item) => ({ ...item, keys: (item.keys ?? []).join('，') }));
+        setItems(rows);
+        setSaved(JSON.stringify(rows));
+      };
+      React.useEffect(() => {
+        let alive = true;
+        void fetch(`${API}/portraits?id=${encodeURIComponent(cardId)}`, { cache: 'no-store', credentials: 'same-origin' })
+          .then((response) => response.json())
+          .then((data) => { if (alive && data?.ok === true) load(data.items); })
+          .catch(() => { /* optional */ });
+        return () => { alive = false; };
+      }, [cardId]);
+      if (items === null) return null;
+      const dirty = JSON.stringify(items) !== saved;
+      const payload = (rows) => rows.map((item) => ({ id: item.id, label: item.label, keys: item.keys, image: item.image }));
+      const upload = async (event) => {
+        const files = Array.from(event.target.files ?? []).slice(0, 12);
+        event.target.value = '';
+        setUploading(true);
+        let latest = null;
+        for (const file of files) {
+          const label = file.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 20);
+          try {
+            const response = await fetch(`${API}/portraits?id=${encodeURIComponent(cardId)}&label=${encodeURIComponent(label)}`, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/octet-stream', [ACTION_HEADER]: '1' },
+              body: await file.arrayBuffer(),
+            });
+            const data = await response.json();
+            if (data?.ok !== true) throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
+            latest = data.items;
+          } catch (caught) {
+            toastError(`${file.name}：${String(caught?.message ?? caught)}`);
+          }
+        }
+        setUploading(false);
+        if (latest !== null) {
+          load(latest);
+          toast('已添加立绘');
+        }
+      };
+      const save = (rows) => void act('savePortraits', { cardId, items: payload(rows) }).then((result) => {
+        if (result?.items) {
+          load(result.items);
+          toast('立绘已保存');
+        }
+      });
+      const patchItem = (index, next) => setItems(items.map((item, at) => (at === index ? { ...item, ...next } : item)));
+      const move = (index) => {
+        if (index === 0) return;
+        const rows = [...items];
+        const [item] = rows.splice(index, 1);
+        rows.unshift(item);
+        setItems(rows);
+      };
+      return field(`立绘（${items.length}）· 按角色刚说的话和心情切换表情`, h('div', { 'data-persona-portrait-editor': '', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+        h('div', { style: { font, fontSize: 11, color: COLORS.faint, lineHeight: 1.6 } },
+          '每张图一个表情，名字用「开心 / 生气 / 难过 / 害羞 / 惊讶 / 平静」会自带触发词，也可以自己填。第一张是默认表情；对话里会浮在输入框右上方。'),
+        items.length === 0 ? null : h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          ...items.map((item, index) => h('div', {
+            key: item.id,
+            style: { width: 150, border: `1px solid ${index === 0 ? COLORS.accent : COLORS.border}`, borderRadius: 8, padding: 6, display: 'flex', flexDirection: 'column', gap: 4 },
+          },
+          h('img', { src: `${API}/image?id=${encodeURIComponent(item.image.replace(/^img:/, ''))}`, alt: item.label, style: { width: '100%', height: 120, objectFit: 'contain', background: COLORS.layer, borderRadius: 6 } }),
+          h('input', { value: item.label, maxLength: 20, 'aria-label': '表情名', placeholder: '表情名', onChange: (event) => patchItem(index, { label: event.target.value }), style: { ...inputStyle(), padding: '3px 6px' } }),
+          h('input', { value: item.keys, 'aria-label': '触发词', placeholder: '触发词（可空）', onChange: (event) => patchItem(index, { keys: event.target.value }), style: { ...inputStyle(), padding: '3px 6px', fontSize: 11 } }),
+          h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+            index === 0
+              ? h('span', { style: { font, fontSize: 11, color: COLORS.accent, padding: '2px 4px' } }, '默认')
+              : h('button', { type: 'button', style: { ...buttonStyle('ghost'), fontSize: 11, padding: '2px 4px' }, onClick: () => move(index) }, '设为默认'),
+            h('button', {
+              type: 'button', style: { ...buttonStyle('ghost'), fontSize: 11, padding: '2px 4px' },
+              onClick: () => void act('useAvatarFromPortrait', { cardId, portraitId: item.id }).then((result) => { if (result !== null) toast('已设为头像'); }),
+            }, '作头像'),
+            h('button', { type: 'button', style: { ...buttonStyle('ghost'), fontSize: 11, padding: '2px 4px', color: COLORS.danger }, onClick: () => save(items.filter((_, at) => at !== index)) }, '删除'))))),
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          h('button', { type: 'button', style: buttonStyle(), disabled: uploading, onClick: () => fileRef.current?.click() }, uploading ? '上传中…' : '＋ 添加立绘'),
+          dirty ? h('button', { type: 'button', style: buttonStyle('primary'), onClick: () => save(items) }, '保存立绘') : null,
+          h('input', { ref: fileRef, type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, style: { display: 'none' }, 'data-portrait-upload': '', onChange: (event) => { void upload(event); } }))));
+    }
+
     function CardUserFields(props) {
       const { cardId } = props;
       const [value, setValue] = React.useState(null);
@@ -2762,6 +2921,7 @@ window.__ModuleLoader__.load({
               style: { ...inputStyle(), resize: 'vertical', lineHeight: 1.6 },
             }))),
             !isNew && !isDraftCard ? h(CardUserFields, { cardId }) : null,
+            !isNew && !isDraftCard ? h(PortraitFields, { cardId }) : null,
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                 h('span', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -2998,6 +3158,19 @@ window.__ModuleLoader__.load({
             }, QuickMountPanel);
           } catch (error) {
             console.warn('[dsh-persona] could not register the quick mount panel:', error);
+            return () => {};
+          }
+        });
+
+        ctx.slots.inject('shell.overlay', () => {
+          try {
+            return ctx.slots.register({
+              name: 'shell.overlay',
+              id: 'dsh-persona-portraits',
+              order: 480,
+            }, PortraitOverlay);
+          } catch (error) {
+            console.warn('[dsh-persona] could not register the portrait overlay:', error);
             return () => {};
           }
         });

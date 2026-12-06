@@ -10,6 +10,7 @@ import { repairJson, enrichReasonText, renderPreviewCard, aiSplitCard, aiNormali
 import { extractDocxText } from './lib/docx.js';
 import { StoryStore, activeSituation, conditionVars, detectOoc, evalCondition, normalizeState, parseConditions, parseSituations } from './lib/story.js';
 import { extractDocument } from './lib/ingest.js';
+import { PortraitStore, pickExpression, speakerText } from './lib/portraits.js';
 import { WorldBookStore, fromSillyTavernWorld, toSillyTavernWorld } from './lib/worldbook.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'dsh-persona-test-'));
@@ -975,6 +976,29 @@ source:
     check('world keyword entry renders on hit', hit.includes('内环星系') && hit.includes('与当前话题相关'));
     const groupText = renderGroup([worldCard, { id: 'wc2', name: '大副', sections: { identity: '大副' } }], { worldBooks: books, userText: '帝国' });
     check('group renders the world once', groupText.split('没有魔法').length === 2 && groupText.includes('内环星系'), groupText);
+  }
+
+  // Portraits: expression picking and group speaker split.
+  {
+    const items = [
+      { id: 'p-a', label: '平静', keys: [], image: 'img:a' },
+      { id: 'p-b', label: '开心', keys: [], image: 'img:b' },
+      { id: 'p-c', label: '难过', keys: [], image: 'img:c' },
+      { id: 'p-d', label: '决意', keys: ['握紧', '咬牙'], image: 'img:d' },
+    ];
+    check('preset words pick an expression', pickExpression(items, { replyText: '她笑着说：哈哈' }).label === '开心');
+    check('custom keys pick an expression', pickExpression(items, { replyText: '他咬牙，握紧了剑' }).label === '决意');
+    check('most hits win', pickExpression(items, { replyText: '笑了一下，又哭了，泪流不止' }).label === '难过');
+    check('mood is the fallback', pickExpression(items, { replyText: '嗯。', mood: '有点难过' }).label === '难过');
+    check('first item is the default', pickExpression(items, { replyText: '嗯。' }).label === '平静');
+    const group = '白鹭：她笑了。\n继续说着。\n渡鸦：他哭了。';
+    check('speaker text splits a group reply', speakerText(group, ['白鹭', '渡鸦'], '白鹭') === '白鹭：她笑了。\n继续说着。' && speakerText(group, ['白鹭', '渡鸦'], '渡鸦') === '渡鸦：他哭了。');
+    check('speaker text without names keeps the reply', speakerText('她笑了', ['白鹭'], '白鹭') === '她笑了');
+    const portraitStore = new PortraitStore(join(dir, 'portraits-test'));
+    portraitStore.add('heron', { label: '开心', image: 'img:img-x1' });
+    portraitStore.add('heron', { label: '', image: 'img:img-x2' });
+    check('portrait store adds and defaults labels', portraitStore.list('heron').map((item) => item.label).join() === '开心,默认');
+    check('portrait store rejects bad images', portraitStore.save('heron', [{ label: 'x', image: 'http://evil' }]).length === 0 && portraitStore.list('heron').length === 0);
   }
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

@@ -107,6 +107,13 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   再加上剧情记录员记下的头衔；
 - **时间线**：`cardTimeline()` 合并版本（可恢复）、成长建议、记忆，按时间倒序。
 
+### 立绘
+
+`PortraitStore`（lib/portraits.js）存 `portraits/<cardId>.json`：`[{id, label, keys, image: 'img:…'}]`，第一张为默认。
+`agent/status` idle 时 `updateExpressions()` 用 `pickExpression()` 选表情（触发词在回复里出现次数最多的 > 心情匹配 > 默认；
+群聊用 `speakerText()` 只取该角色的台词），写进 `story.expressions`；`buildState` 的 `conversation.portraits` 给客户端。
+客户端 `PortraitOverlay`（shell.overlay）只在有输入框状态片挂着时显示，显示期间每 8 秒刷新一次。
+
 ### 世界书
 
 `WorldBookStore.booksFor(cardIds)` 给出对挂载角色生效的书（启用、有条目，且 `scope: global` 或绑定了其中一张卡）。

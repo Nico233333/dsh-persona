@@ -273,6 +273,7 @@ function emptyStory(sessionId) {
     states: {},
     user: { name: '', persona: '', titles: [] },
     ooc: null,
+    expressions: {},
     snapshots: [],
     anchors: [],
     updatedAt: null,
@@ -305,6 +306,9 @@ function normalizeStory(raw, sessionId) {
       titles: Array.isArray(user.titles) ? user.titles.map((title) => str(title, 40)).filter(Boolean).slice(0, 12) : [],
     },
     ooc: raw.ooc !== null && typeof raw.ooc === 'object' && typeof raw.ooc.reason === 'string' ? raw.ooc : null,
+    expressions: raw.expressions !== null && typeof raw.expressions === 'object'
+      ? Object.fromEntries(Object.entries(raw.expressions).filter(([cardId, id]) => CARD_ID_PATTERN.test(cardId) && typeof id === 'string').slice(0, 20))
+      : {},
     snapshots: Array.isArray(raw.snapshots) ? raw.snapshots.slice(-MAX_SNAPSHOTS) : [],
     anchors: Array.isArray(raw.anchors) ? raw.anchors.filter((id) => typeof id === 'string').slice(0, MAX_ANCHORS) : [],
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
