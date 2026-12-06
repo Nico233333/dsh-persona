@@ -649,6 +649,29 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', disabled: busy, style: small, onClick: () => run('dismissOoc') }, '忽略')))
           : null,
 
+        story.proactive
+          ? h('div', { 'data-persona-proactive': '', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 } },
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+              h('input', {
+                type: 'checkbox', checked: story.proactive.enabled, disabled: busy, 'aria-label': '角色主动找你',
+                onChange: (event) => run('setProactive', { enabled: event.target.checked }, event.target.checked ? '开启了：角色会主动找你' : '已关闭主动消息'),
+              }),
+              h('span', { style: { fontWeight: 600 } }, '角色主动找你'),
+              h('span', { style: { color: COLORS.muted } }, '：我'),
+              h('select', {
+                value: String(story.proactive.minutes), disabled: busy, 'aria-label': '多久没说话',
+                onChange: (event) => run('setProactive', { minutes: Number(event.target.value) }),
+                style: { ...inputStyle(), width: 'auto', padding: '1px 4px', fontSize: 12 },
+              }, ...[5, 15, 30, 60, 120, 240, 480].concat([5, 15, 30, 60, 120, 240, 480].includes(story.proactive.minutes) ? [] : [story.proactive.minutes])
+                .map((minutes) => h('option', { key: minutes, value: String(minutes) }, minutes < 60 ? `${minutes} 分钟` : `${minutes / 60} 小时`))),
+              h('span', { style: { color: COLORS.muted } }, '没说话时')),
+            story.proactive.enabled
+              ? h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, color: COLORS.muted } },
+                h('input', { type: 'checkbox', checked: story.proactive.quiet, disabled: busy, onChange: (event) => run('setProactive', { quiet: event.target.checked }) }),
+                '夜里（23:00–8:00）不打扰 · 每次沉默最多一条，每天最多 3 条；dsh 需要开着')
+              : null)
+          : null,
+
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
             h('span', { style: { flex: '1 1 auto', fontSize: 12, fontWeight: 600 } }, '前情提要'),

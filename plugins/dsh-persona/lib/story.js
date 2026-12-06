@@ -274,9 +274,23 @@ function emptyStory(sessionId) {
     user: { name: '', persona: '', titles: [] },
     ooc: null,
     expressions: {},
+    proactive: { enabled: false, minutes: 30, quiet: true, sentToday: 0, day: '' },
     snapshots: [],
     anchors: [],
     updatedAt: null,
+  };
+}
+
+/** Proactive messages: off by default, 5–720 idle minutes, quiet hours on. */
+export function normalizeProactive(raw) {
+  const value = raw !== null && typeof raw === 'object' ? raw : {};
+  const minutes = Number(value.minutes);
+  return {
+    enabled: value.enabled === true,
+    minutes: Number.isFinite(minutes) ? Math.min(720, Math.max(5, Math.round(minutes))) : 30,
+    quiet: value.quiet !== false,
+    sentToday: Math.max(0, Math.min(99, Number(value.sentToday) || 0)),
+    day: typeof value.day === 'string' ? value.day.slice(0, 10) : '',
   };
 }
 
@@ -306,6 +320,7 @@ function normalizeStory(raw, sessionId) {
       titles: Array.isArray(user.titles) ? user.titles.map((title) => str(title, 40)).filter(Boolean).slice(0, 12) : [],
     },
     ooc: raw.ooc !== null && typeof raw.ooc === 'object' && typeof raw.ooc.reason === 'string' ? raw.ooc : null,
+    proactive: normalizeProactive(raw.proactive),
     expressions: raw.expressions !== null && typeof raw.expressions === 'object'
       ? Object.fromEntries(Object.entries(raw.expressions).filter(([cardId, id]) => CARD_ID_PATTERN.test(cardId) && typeof id === 'string').slice(0, 20))
       : {},
