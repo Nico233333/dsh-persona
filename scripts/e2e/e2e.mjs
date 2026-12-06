@@ -502,6 +502,38 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   await action({ action: 'saveWorldBook', book: { id: imported.book.id, enabled: true } });
 }
 
+// Portraits: upload expressions, switch by what the character just said.
+{
+  const { placeholderPng } = await import(join(pluginDir, 'lib', 'png.js'));
+  const uploadPortrait = (label) => fetch(`${base}/api/dsh/persona/portraits?id=${importedId}&label=${encodeURIComponent(label)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream', 'x-dsh-persona-action': '1' },
+    body: placeholderPng(),
+  }).then((response) => response.json());
+  await uploadPortrait('平静');
+  const two = await uploadPortrait('开心');
+  check('portraits upload', two.ok === true && two.items.length === 2 && two.items[1].label === '开心', JSON.stringify(two));
+  const notImage = await fetch(`${base}/api/dsh/persona/portraits?id=${importedId}`, { method: 'POST', headers: { 'x-dsh-persona-action': '1' }, body: 'hello' }).then((response) => response.json());
+  check('non-image portrait refused', notImage.ok === false);
+  const portraitAgent = makeAgent('sess-portrait');
+  agentsList.push(portraitAgent.agent);
+  hostScope.emit('agent/created', { agent: portraitAgent.agent });
+  await action({ action: 'mountSession', sessionId: 'sess-portrait', cardIds: [importedId] });
+  const stateOf = () => fetch(`${base}/api/dsh/persona/state?sessionId=sess-portrait`).then((response) => response.json());
+  check('default expression before any reply', (await stateOf()).conversation?.portraits?.[0]?.label === '平静', JSON.stringify((await stateOf()).conversation?.portraits));
+  portraitAgent.events.push({ seq: 0, type: 'user/message', data: { id: 'p-u0', role: 'user', content: [{ type: 'text', text: '我带了热可可' }] } });
+  portraitAgent.events.push({ seq: 1, type: 'assistant/message', data: { message: { id: 'p-a0', role: 'assistant', content: [{ type: 'text', text: '她忍不住笑了，眼睛弯成月牙：“哈哈，你还记得。”' }] } } });
+  await portraitAgent.scope.emit('agent/status', { agent: portraitAgent.agent, status: 'idle' });
+  check('reply switches the expression', (await stateOf()).conversation?.portraits?.[0]?.label === '开心');
+  const items = two.items;
+  await action({ action: 'savePortraits', cardId: importedId, items: [{ ...items[1], keys: '月牙' }, items[0]] });
+  const listed = await fetch(`${base}/api/dsh/persona/portraits?id=${importedId}`).then((response) => response.json());
+  check('portraits reorder and take custom keys', listed.items[0].label === '开心' && listed.items[0].keys[0] === '月牙');
+  await action({ action: 'useAvatarFromPortrait', cardId: importedId, portraitId: items[0].id });
+  const avatarCard = await fetch(`${base}/api/dsh/persona/card?id=${importedId}`).then((response) => response.json());
+  check('portrait can become the avatar', avatarCard.card.avatar === items[0].image);
+}
+
 const png = await fetch(`${base}/api/dsh/persona/export?id=${importedId}&format=png`);
 const pngBytes = Buffer.from(await png.arrayBuffer());
 check('png export route', png.status === 200 && png.headers.get('content-type') === 'image/png' && pngBytes[1] === 0x50);
@@ -519,7 +551,11 @@ clientModule.apply({
   get: () => null,
   slots: {
     inject: (name, fn) => fn(),
-    register: (meta, component) => { components[meta.name] = component; return () => {}; },
+    register: (meta, component) => {
+      components[`${meta.name}:${meta.id ?? meta.key}`] = component;
+      if (!(meta.name in components)) components[meta.name] = component;
+      return () => {};
+    },
   },
 });
 check('client registers page', typeof components.main === 'function');
@@ -564,6 +600,30 @@ check('world book tab lists the book', await clickText('世界书') && text().in
   await settle();
   const body = window.document.querySelector('textarea[aria-label="条目正文"]');
   check('world book editor shows its entries', body?.value === '雾港入夜后禁止点灯。' && text().includes('导出酒馆格式') && text().includes('绑定的角色'), text().slice(0, 400));
+}
+
+{
+  // The portrait overlay appears once a composer chip is on screen.
+  const overlayHost = window.document.createElement('div');
+  window.document.body.appendChild(overlayHost);
+  const overlayRoot = createRoot(overlayHost);
+  const chipHost = window.document.createElement('div');
+  window.document.body.appendChild(chipHost);
+  const chipRoot = createRoot(chipHost);
+  await act(async () => {
+    overlayRoot.render(React.createElement(components['shell.overlay:dsh-persona-portraits'] ?? (() => null)));
+    chipRoot.render(React.createElement(components['conversation.input.left'], { sessionId: 'sess-portrait' }));
+  });
+  await settle(600);
+  const shown = window.document.querySelector('[data-persona-portraits] img');
+  check('portrait overlay shows the current expression', shown !== null && shown.getAttribute('alt')?.includes('开心'), overlayHost.innerHTML.slice(0, 300));
+  check('chip uses the portrait as its avatar', chipHost.querySelector('img') !== null);
+  await act(async () => { chipRoot.unmount(); });
+  await settle(100);
+  check('overlay hides without a conversation', window.document.querySelector('[data-persona-portraits]') === null);
+  await act(async () => { overlayRoot.unmount(); });
+  overlayHost.remove();
+  chipHost.remove();
 }
 
 const editOpened = await (async () => {

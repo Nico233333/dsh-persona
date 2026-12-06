@@ -1273,6 +1273,13 @@ export class PersonaStore {
    * @param {Uint8Array} data
    * @returns {string} the new `img:` avatar reference.
    */
+  savePortraitImage(cardId, data) {
+    if (imageSize(data) === null) throw new Error('不是可识别的图片（支持 PNG / JPEG / WebP）');
+    if (!this.hasPersona(cardId)) throw new Error(`卡片不存在: ${cardId}`);
+    const kind = isPng(data) ? 'png' : data[0] === 0xff ? 'jpg' : 'webp';
+    return `img:${this.saveImage({ data, filename: `portrait.${kind}` }).id}`;
+  }
+
   setAvatarImage(cardId, data) {
     if (imageSize(data) === null) throw new Error('不是可识别的图片');
     const draft = this.hasDraft(cardId);
