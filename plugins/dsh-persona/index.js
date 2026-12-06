@@ -14,7 +14,7 @@
  *
  * @module dsh-persona/host
  */
-import { PersonaStore } from './lib/store.js';
+import { PersonaStore, toCharacterCardV2 } from './lib/store.js';
 import { speechPlan } from './lib/speech.js';
 import { PortraitStore, pickExpression, speakerText } from './lib/portraits.js';
 import { WorldBookStore, fromSillyTavernWorld, isWorldBookId, toSillyTavernWorld } from './lib/worldbook.js';
@@ -208,6 +208,91 @@ export function turnFacts(agent) {
   const last = events.at(-1);
   const seq = Number.isInteger(last?.seq) ? last.seq : events.length - 1;
   return { seq, replies, anchors, lastReply, events };
+}
+
+const SHARE_FORMAT = 'dsh-persona-share';
+const MAX_SHARE_IMAGE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * One-file share package: the card (SillyTavern v2 JSON, so the card part is
+ * readable anywhere), its avatar, its portraits and the world books bound to
+ * it. Memories, stories and the user's own identity are never included.
+ * @param {{ store: PersonaStore, worlds?: WorldBookStore, portraits?: PortraitStore }} deps
+ * @param {string} id card id.
+ */
+export function buildSharePackage(deps, id) {
+  const card = deps.store.getCard(id);
+  if (card === null) throw new Error(`卡片不存在: ${id}`);
+  const image = (ref) => {
+    if (typeof ref !== 'string' || !ref.startsWith('img:')) return null;
+    try {
+      const read = deps.store.readImage(ref.slice(4));
+      return read.data.length <= MAX_SHARE_IMAGE_BYTES ? { mime: read.mime, data: read.data.toString('base64') } : null;
+    } catch {
+      return null;
+    }
+  };
+  const portraits = (deps.portraits?.list(id) ?? [])
+    .map((item) => ({ label: item.label, keys: item.keys, image: image(item.image) }))
+    .filter((item) => item.image !== null);
+  const worldBooks = (deps.worlds?.list() ?? [])
+    .filter((book) => book.scope === 'cards' && book.cardIds.includes(id))
+    .map((book) => toSillyTavernWorld(book));
+  return {
+    format: SHARE_FORMAT,
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    name: card.name,
+    card: toCharacterCardV2(card),
+    avatar: image(card.avatar),
+    portraits,
+    worldBooks,
+  };
+}
+
+/**
+ * Import a share package as a new card with its avatar, portraits and world
+ * books (bound to the new card).
+ * @returns {{ id: string, name: string, format: string, portraits: number, worldBooks: number }}
+ */
+export function importSharePackage(deps, pkg, filename, options = {}) {
+  if (pkg?.format !== SHARE_FORMAT || pkg.card === null || typeof pkg.card !== 'object') throw new Error('不是有效的人格分享包');
+  const result = deps.store.importText({ text: JSON.stringify(pkg.card), filename: filename || `${String(pkg.name ?? 'share')}.json` });
+  const id = result.card.id;
+  const bytesOf = (entry) => {
+    if (entry === null || typeof entry !== 'object' || typeof entry.data !== 'string') return null;
+    const data = Buffer.from(entry.data, 'base64');
+    return data.length > 0 && data.length <= MAX_SHARE_IMAGE_BYTES ? new Uint8Array(data) : null;
+  };
+  const avatar = bytesOf(pkg.avatar);
+  if (avatar !== null) {
+    try { deps.store.setAvatarImage(id, avatar); } catch { /* avatar is optional */ }
+  }
+  let portraits = 0;
+  if (deps.portraits !== undefined) {
+    const items = [];
+    for (const entry of (Array.isArray(pkg.portraits) ? pkg.portraits : []).slice(0, 24)) {
+      const data = bytesOf(entry?.image);
+      if (data === null) continue;
+      try {
+        items.push({ label: entry.label, keys: entry.keys, image: deps.store.savePortraitImage(id, data) });
+      } catch { /* skip an unreadable image */ }
+    }
+    portraits = deps.portraits.save(id, items).length;
+  }
+  let worldBooks = 0;
+  if (deps.worlds !== undefined) {
+    for (const raw of (Array.isArray(pkg.worldBooks) ? pkg.worldBooks : []).slice(0, 10)) {
+      const book = fromSillyTavernWorld(raw);
+      if (book === null) continue;
+      try {
+        deps.worlds.save({ ...book, scope: 'cards', cardIds: [id] });
+        worldBooks += 1;
+      } catch { /* book limit reached */ }
+    }
+  }
+  if (options.login === true) deps.store.setGlobal(id);
+  return { id, name: result.card.name, format: 'share', portraits, worldBooks };
 }
 
 /**
@@ -1529,6 +1614,17 @@ function isCharacterCard(inspection) {
 async function importOne(deps, extraction, filename, options) {
   const aiEnabled = options?.aiEnabled !== false;
   const login = options?.login === true;
+  if (extraction.kind === 'text' && typeof extraction.text === 'string' && extraction.text.includes(SHARE_FORMAT)) {
+    let parsed = null;
+    try { parsed = JSON.parse(extraction.text); } catch { parsed = null; }
+    if (parsed?.format === SHARE_FORMAT) {
+      try {
+        return { imported: importSharePackage(deps, parsed, filename, { login }) };
+      } catch (error) {
+        return { status: 400, error: 'import-failed', message: String(error?.message ?? error) };
+      }
+    }
+  }
   const isPng = extraction.kind === 'png';
   const sourceText = isPng ? extraction.text : extraction.text ?? null;
   if (isPng && sourceText === null) {
@@ -1982,6 +2078,14 @@ async function applyAction(deps, body) {
       const failures = [];
       for (const item of items.slice(0, 20)) {
         try {
+          if (typeof item?.text === 'string' && item.text.includes(SHARE_FORMAT)) {
+            let parsed = null;
+            try { parsed = JSON.parse(item.text); } catch { parsed = null; }
+            if (parsed?.format === SHARE_FORMAT) {
+              imported.push({ ...importSharePackage(deps, parsed, String(item?.filename ?? '')), filename: String(item?.filename ?? '') });
+              continue;
+            }
+          }
           const result = store.importText({ text: item?.text, filename: item?.filename });
           const card = result.card;
           const importedName = card.name;
@@ -2362,12 +2466,17 @@ async function handleRequest(deps, req, res) {
         return;
       }
       const requested = url.searchParams.get('format');
-      const format = requested === 'json' || requested === 'png' ? requested : 'markdown';
+      const format = requested === 'json' || requested === 'png' || requested === 'share' ? requested : 'markdown';
       try {
         let body;
         let filename;
         let type;
-        if (format === 'png') {
+        if (format === 'share') {
+          const pkg = buildSharePackage(deps, id);
+          body = Buffer.from(`${JSON.stringify(pkg)}\n`, 'utf8');
+          filename = `${id}.persona.json`;
+          type = 'application/json; charset=utf-8';
+        } else if (format === 'png') {
           const exported = deps.store.exportPng(id);
           body = exported.data;
           filename = exported.filename;

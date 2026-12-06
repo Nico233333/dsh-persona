@@ -432,10 +432,10 @@ window.__ModuleLoader__.load({
     /**
      * Trigger a same-origin card download through the Host export route.
      * @param {{ id: string, name?: string }} card
-     * @param {'markdown'|'json'|'png'} [format] Markdown card, SillyTavern V2 JSON, or SillyTavern PNG.
+     * @param {'markdown'|'json'|'png'|'share'} [format] Markdown card, SillyTavern V2 JSON, SillyTavern PNG, or share package.
      */
     function downloadCard(card, format = 'markdown') {
-      const ext = format === 'json' ? 'json' : format === 'png' ? 'png' : 'md';
+      const ext = format === 'share' ? 'persona.json' : format === 'json' ? 'json' : format === 'png' ? 'png' : 'md';
       const link = document.createElement('a');
       link.href = `${API}/export?id=${encodeURIComponent(card.id)}&format=${format}`;
       link.download = `${String(card.name ?? card.id).replace(/[\\/:*?"<>|]/g, '_')}.${ext}`;
@@ -3302,7 +3302,7 @@ window.__ModuleLoader__.load({
         }, '删除')));
     }
 
-    const EXPORT_FORMATS = [['png', '酒馆角色卡 PNG'], ['json', '酒馆 JSON（V2）'], ['markdown', 'Markdown 卡']];
+    const EXPORT_FORMATS = [['share', '分享包（卡 + 头像 + 立绘 + 世界书）'], ['png', '酒馆角色卡 PNG'], ['json', '酒馆 JSON（V2）'], ['markdown', 'Markdown 卡']];
 
     /**
      * A small 「导出」 button with its own menu. A native select sizes itself
