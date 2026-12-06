@@ -107,6 +107,12 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   再加上剧情记录员记下的头衔；
 - **时间线**：`cardTimeline()` 合并版本（可恢复）、成长建议、记忆，按时间倒序。
 
+### 朗读
+
+客户端在 `conversation.chat.assistant-actions` 注册喇叭按钮（拿到 `messageId`），向 `/speech` 要朗读计划：
+Host 在活跃 agent 的事件里按 id 找到回复，`speechPlan()`（lib/speech.js）按「角色名：」拆段、可只留引号里的台词、去掉动作描写和 Markdown。
+合成在浏览器里做（`speechSynthesis`），每个角色的声音/语速/音调存 `localStorage['dsh-persona:voices']`，因为可用声音随设备而变。
+
 ### 立绘
 
 `PortraitStore`（lib/portraits.js）存 `portraits/<cardId>.json`：`[{id, label, keys, image: 'img:…'}]`，第一张为默认。
