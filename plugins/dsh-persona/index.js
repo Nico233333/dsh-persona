@@ -892,6 +892,40 @@ async function runLlmText(llm, selection, system, prompt, maxTokens, temperature
  * @param {{ userName?: string, ruleHint?: string|null, signal?: AbortSignal }} [options]
  * @returns {Promise<{ ok: boolean, ooc?: boolean, reason?: string, message?: string }>}
  */
+/**
+ * Write the user's next line for them, in the role they play: their identity
+ * in this story, the recent exchange and an optional direction ("我想道歉").
+ * @returns {Promise<{ ok: boolean, text?: string, message?: string }>}
+ */
+export async function aiSuggestReply(ctx, deps, sessionId, cards, events, hint = '') {
+  const llm = ctx.get('llm');
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.();
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function'
+    || typeof selection?.provider !== 'string' || typeof selection?.model !== 'string') {
+    return { ok: false, message: '当前没有可用的默认模型' };
+  }
+  const options = storyOptions(deps, sessionId, cards);
+  const user = options.userName || '用户';
+  const transcript = transcriptText(events, 12).replace(/【用户】/g, `【${user}】`).replace(/【角色】/g, `【${cards.map((card) => card.name).join('、')}】`);
+  if (transcript.trim().length === 0) return { ok: false, message: '对话还是空的，先聊几句' };
+  const direction = String(hint ?? '').trim().slice(0, 200);
+  const system = [
+    `你替用户写他在角色扮演里的下一句话。用户扮演「${user}」${options.userPersona ? `，人设：${options.userPersona.slice(0, 600)}` : ''}。`,
+    '要求：用户自己的口吻，第一人称；接住角色上一句并推动剧情；可以带一个简短的动作描写；不超过 80 个字；不要替角色说话；只输出这句话本身，不加引号以外的说明。',
+  ].join('\n');
+  const prompt = `=== 最近的对话 ===\n${transcript}\n\n${direction ? `=== 用户想表达的方向 ===\n${direction}\n\n` : ''}=== ${user}的下一句 ===`;
+  let reply;
+  try {
+    reply = await runLlmText(llm, selection, system, prompt, 300, 0.9, { timeoutMs: 45000 });
+  } catch (error) {
+    return { ok: false, message: String(error?.message ?? error) };
+  }
+  const text = String(reply ?? '').trim()
+    .replace(new RegExp(`^【?${user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}】?\\s*[：:]\\s*`), '')
+    .slice(0, 400);
+  return text.length > 0 ? { ok: true, text } : { ok: false, message: '模型没有给出内容' };
+}
+
 const DECISIVE_OOC = new Set(['自称 AI', '拒绝扮演']);
 
 export async function aiJudgeOoc(ctx, cards, replyText, options = {}) {
@@ -2008,6 +2042,13 @@ async function applyAction(deps, body) {
       deps.portraits?.forgetCard(cardId);
       break;
     }
+    case 'suggestReply': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      const suggested = await deps.storyRuntime.suggestReply(sessionId, body.hint);
+      if (suggested.ok !== true) return { ok: false, error: 'suggest-failed', message: suggested.message ?? '没想出来' };
+      resultExtra = { suggestion: suggested.text };
+      break;
+    }
     case 'setProactive': {
       if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
       deps.stories.update(sessionId, (story) => {
@@ -2833,6 +2874,15 @@ export function apply(ctx) {
 
   const storyRuntime = {
     /** Bring the story up to date now (manual button or every few replies). */
+    /** Draft the user's next line in their own role (酒馆's "impersonate"). */
+    async suggestReply(sessionId, hint) {
+      const agent = liveAgent(sessionId);
+      if (agent === null) return { ok: false, message: '先打开这个对话' };
+      const cards = mountedCards(sessionId);
+      if (cards.length === 0) return { ok: false, message: '这个对话没有挂载人格' };
+      return aiSuggestReply(ctx, { store, stories }, sessionId, cards, turnFacts(agent).events, hint);
+    },
+
     async keep(sessionId) {
       const agent = liveAgent(sessionId);
       if (agent === null) return { ok: false, message: '先打开这个对话，再整理剧情' };

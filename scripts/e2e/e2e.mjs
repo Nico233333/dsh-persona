@@ -531,6 +531,20 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   await action({ action: 'setProactive', sessionId: 'sess-story', enabled: false });
 }
 
+// 帮我想一句: the model drafts the user's next line in their role.
+{
+  const saved = llmReply;
+  llmReply = () => '阿青：我把灯修好了，你要不要来看看？';
+  const suggested = await action({ action: 'suggestReply', sessionId: 'sess-story', hint: '邀请她' });
+  check('suggest reply drafts the user line', suggested.suggestion === '我把灯修好了，你要不要来看看？', JSON.stringify(suggested).slice(0, 200));
+  const call = llmCalls.at(-1);
+  check('suggest reply uses the story identity and direction', call.system.includes('「阿青」') && call.prompt.includes('邀请她') && call.prompt.includes('【阿青】'), JSON.stringify(call).slice(0, 400));
+  llmReply = null;
+  const failed = await action({ action: 'suggestReply', sessionId: 'sess-story' });
+  check('suggest reply without a model fails readably', failed.ok === false && failed.message.includes('模型'));
+  llmReply = saved;
+}
+
 // Portraits: upload expressions, switch by what the character just said.
 {
   const { placeholderPng } = await import(join(pluginDir, 'lib', 'png.js'));
@@ -754,11 +768,12 @@ check('chip shows group', window.document.querySelector('button[aria-label]')?.t
 await act(async () => { root.unmount(); });
 
 // Story tab: the chip shows relationship facts; the panel edits story state and branches.
+let composerDraft = null;
 {
   const storyRoot = createRoot(window.document.getElementById('root'));
   await act(async () => {
     storyRoot.render(React.createElement(React.Fragment, null,
-      React.createElement(components['conversation.input.left'], { sessionId: 'sess-story' }),
+      React.createElement(components['conversation.input.left'], { sessionId: 'sess-story', inputActions: { setDraft: (value) => { composerDraft = value; } } }),
       React.createElement(components['shell.overlay'])));
   });
   await settle();
@@ -774,6 +789,18 @@ await act(async () => { root.unmount(); });
   await settle(600);
   check('story tab opens from the badge', text().includes('前情提要') && text().includes('剧情线') && text().includes('记得的事'), text().slice(0, 500));
   check('story tab lists memories and titles', text().includes('阿青送过一封信') && text().includes('灯塔的客人'));
+  {
+    const savedReply = llmReply;
+    llmReply = () => '我把灯修好了。';
+    const suggestButton = [...window.document.querySelectorAll('[data-persona-suggest] button')][0];
+    await act(async () => { suggestButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+    await settle(400);
+    check('帮我想一句 fills the composer', composerDraft === '我把灯修好了。', String(composerDraft));
+    llmReply = savedReply;
+    const reopen = window.document.querySelector('[data-persona-story]');
+    await act(async () => { reopen.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+    await settle(600);
+  }
   const memoryInput = window.document.querySelector('input[aria-label="让白鹭记住"]');
   const setValue = async (element, value) => {
     const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set;
