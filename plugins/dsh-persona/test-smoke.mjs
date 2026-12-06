@@ -10,6 +10,7 @@ import { repairJson, enrichReasonText, renderPreviewCard, aiSplitCard, aiNormali
 import { extractDocxText } from './lib/docx.js';
 import { StoryStore, activeSituation, conditionVars, detectOoc, evalCondition, normalizeState, parseConditions, parseSituations } from './lib/story.js';
 import { extractDocument } from './lib/ingest.js';
+import { speechPlan, speakable } from './lib/speech.js';
 import { PortraitStore, pickExpression, speakerText } from './lib/portraits.js';
 import { WorldBookStore, fromSillyTavernWorld, toSillyTavernWorld } from './lib/worldbook.js';
 
@@ -999,6 +1000,19 @@ source:
     portraitStore.add('heron', { label: '', image: 'img:img-x2' });
     check('portrait store adds and defaults labels', portraitStore.list('heron').map((item) => item.label).join() === '开心,默认');
     check('portrait store rejects bad images', portraitStore.save('heron', [{ label: 'x', image: 'http://evil' }]).length === 0 && portraitStore.list('heron').length === 0);
+  }
+
+  // Read-aloud planning.
+  {
+    const solo = [{ id: 'heron', name: '白鹭（灯塔看守）' }];
+    const reply = '她低下头（声音很轻）：“谢谢你。”*转身离开*\n“明天见。”';
+    check('dialogue-only keeps the quoted lines', speechPlan(reply, solo, { dialogue: true }).map((item) => item.text).join('|') === '谢谢你。\n明天见。', JSON.stringify(speechPlan(reply, solo, { dialogue: true })));
+    check('full read drops stage directions', speechPlan(reply, solo)[0].text === '她低下头：“谢谢你。”\n“明天见。”' && speechPlan(reply, solo)[0].cardId === 'heron', JSON.stringify(speechPlan(reply, solo)));
+    check('narration without quotes is still read', speechPlan('他沉默了很久。', solo, { dialogue: true })[0].text === '他沉默了很久。');
+    const duo = [...solo, { id: 'raven', name: '渡鸦' }];
+    const plan = speechPlan('夜很深。\n白鹭：“你来了。”\n渡鸦：*冷笑* 哼，又是你。\n**白鹭**：“别吵。”', duo, { dialogue: true });
+    check('group reply splits by speaker (short names, bold)', plan.map((item) => `${item.cardId}:${item.text}`).join('|') === 'null:夜很深。|heron:你来了。|raven:哼，又是你。|heron:别吵。', JSON.stringify(plan));
+    check('markdown is not read', speakable('## 标题\n- 一项 `code`') === '标题\n一项 code');
   }
 
   console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

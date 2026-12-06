@@ -529,6 +529,10 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   await action({ action: 'savePortraits', cardId: importedId, items: [{ ...items[1], keys: '月牙' }, items[0]] });
   const listed = await fetch(`${base}/api/dsh/persona/portraits?id=${importedId}`).then((response) => response.json());
   check('portraits reorder and take custom keys', listed.items[0].label === '开心' && listed.items[0].keys[0] === '月牙');
+  const speech = await fetch(`${base}/api/dsh/persona/speech?sessionId=sess-portrait&messageId=p-a0&dialogue=1`).then((response) => response.json());
+  check('speech plan for a reply', speech.ok === true && speech.segments.length === 1 && speech.segments[0].cardId === importedId && speech.segments[0].text === '哈哈，你还记得。', JSON.stringify(speech));
+  const missing = await fetch(`${base}/api/dsh/persona/speech?sessionId=sess-portrait&messageId=nope`).then((response) => response.json());
+  check('speech plan for an unknown reply', missing.ok === false && missing.error === 'message-unavailable');
   await action({ action: 'useAvatarFromPortrait', cardId: importedId, portraitId: items[0].id });
   const avatarCard = await fetch(`${base}/api/dsh/persona/card?id=${importedId}`).then((response) => response.json());
   check('portrait can become the avatar', avatarCard.card.avatar === items[0].image);
@@ -618,6 +622,28 @@ check('world book tab lists the book', await clickText('世界书') && text().in
   const shown = window.document.querySelector('[data-persona-portraits] img');
   check('portrait overlay shows the current expression', shown !== null && shown.getAttribute('alt')?.includes('开心'), overlayHost.innerHTML.slice(0, 300));
   check('chip uses the portrait as its avatar', chipHost.querySelector('img') !== null);
+  // Read aloud: a fake speechSynthesis records what would be spoken.
+  const spoken = [];
+  window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+  window.speechSynthesis = {
+    getVoices: () => [{ name: '晓晓', voiceURI: 'xiaoxiao', lang: 'zh-CN' }],
+    cancel: () => {},
+    speak: (utterance) => { spoken.push(utterance); setTimeout(() => utterance.onend?.(), 0); },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  window.localStorage.setItem('dsh-persona:voices', JSON.stringify({ prefs: { dialogue: true }, cards: { [importedId]: { voice: 'xiaoxiao', rate: 1.2, pitch: 0.8 } } }));
+  const actionHost = window.document.createElement('div');
+  window.document.body.appendChild(actionHost);
+  const actionRoot = createRoot(actionHost);
+  await act(async () => { actionRoot.render(React.createElement(components['conversation.chat.assistant-actions'], { sessionId: 'sess-portrait', messageId: 'p-a0' })); });
+  const speakButton = actionHost.querySelector('[data-persona-voice]');
+  check('reply offers read-aloud', speakButton !== null);
+  if (speakButton !== null) await act(async () => { speakButton.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  await settle(300);
+  check('reads with the character voice', spoken.length === 1 && spoken[0].text === '哈哈，你还记得。' && spoken[0].voice?.voiceURI === 'xiaoxiao' && spoken[0].rate === 1.2, JSON.stringify(spoken));
+  await act(async () => { actionRoot.unmount(); });
+  actionHost.remove();
   await act(async () => { chipRoot.unmount(); });
   await settle(100);
   check('overlay hides without a conversation', window.document.querySelector('[data-persona-portraits]') === null);

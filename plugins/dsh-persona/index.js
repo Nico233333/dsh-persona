@@ -15,6 +15,7 @@
  * @module dsh-persona/host
  */
 import { PersonaStore } from './lib/store.js';
+import { speechPlan } from './lib/speech.js';
 import { PortraitStore, pickExpression, speakerText } from './lib/portraits.js';
 import { WorldBookStore, fromSillyTavernWorld, isWorldBookId, toSillyTavernWorld } from './lib/worldbook.js';
 import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPersona, selectLore, splitGreetings } from './lib/cards.js';
@@ -207,6 +208,25 @@ export function turnFacts(agent) {
   const last = events.at(-1);
   const seq = Number.isInteger(last?.seq) ? last.seq : events.length - 1;
   return { seq, replies, anchors, lastReply, events };
+}
+
+/**
+ * Text of one assistant reply in a live conversation, or null.
+ * @param {any} ctx Host context.
+ * @param {string} sessionId
+ * @param {string} messageId
+ */
+function replyTextById(ctx, sessionId, messageId) {
+  let agent = null;
+  try { agent = ctx.get('agents')?.get?.(sessionId) ?? null; } catch { agent = null; }
+  if (agent === null) return null;
+  for (const event of sessionEvents(agent)) {
+    if (event?.type === 'assistant/message' && event.data?.message?.id === messageId) {
+      const text = messageText(event.data.message);
+      return text.length > 0 ? text : null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -2359,6 +2379,24 @@ async function handleRequest(deps, req, res) {
     }
     if (rest === '/avatar-crops' || rest === '/avatar-crops/') {
       sendJson(res, 200, { ok: true, crops: deps.store.pendingAvatarCrops() });
+      return;
+    }
+    if (rest === '/speech' || rest === '/speech/') {
+      const sessionId = url.searchParams.get('sessionId') ?? '';
+      const messageId = url.searchParams.get('messageId') ?? '';
+      if (!isSafeSessionId(sessionId) || messageId.length === 0 || messageId.length > 200) {
+        sendJson(res, 400, { ok: false, error: 'invalid-request' });
+        return;
+      }
+      const effective = deps.store.effective(sessionId);
+      const members = (effective?.personaIds ?? []).map((id) => deps.store.getCard(id)).filter(Boolean)
+        .map((card) => ({ id: card.id, name: card.name }));
+      const text = replyTextById(deps.ctx, sessionId, messageId);
+      if (text === null) {
+        sendJson(res, 404, { ok: false, error: 'message-unavailable', message: '找不到这条回复（对话可能还没打开）' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, members, segments: speechPlan(text, members, { dialogue: url.searchParams.get('dialogue') === '1' }) });
       return;
     }
     if (rest === '/portraits' || rest === '/portraits/') {

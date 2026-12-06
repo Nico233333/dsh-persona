@@ -814,6 +814,207 @@ window.__ModuleLoader__.load({
         }, '×'));
     }
 
+    // ---------------------------------------------------------------------
+    // Read aloud with each character's own voice (Web Speech API)
+    // ---------------------------------------------------------------------
+
+    const VOICE_KEY = 'dsh-persona:voices';
+    const speechApi = () => (typeof window !== 'undefined' && window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function'
+      ? window.speechSynthesis : null);
+
+    /** Per-device voice settings: `{ prefs: {dialogue, narrator}, cards: {cardId: {voice, rate, pitch}} }`. */
+    function loadVoiceSettings() {
+      try {
+        const raw = JSON.parse(window.localStorage?.getItem(VOICE_KEY) ?? '{}');
+        return { prefs: { dialogue: raw?.prefs?.dialogue !== false, narrator: String(raw?.prefs?.narrator ?? '') }, cards: raw?.cards && typeof raw.cards === 'object' ? raw.cards : {} };
+      } catch {
+        return { prefs: { dialogue: true, narrator: '' }, cards: {} };
+      }
+    }
+
+    function saveVoiceSettings(next) {
+      try { window.localStorage?.setItem(VOICE_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+    }
+
+    /** Installed voices, Chinese first; re-rendered when the browser finishes loading them. */
+    function useVoices() {
+      const api = speechApi();
+      const [voices, setVoices] = React.useState(() => (api ? api.getVoices() : []));
+      React.useEffect(() => {
+        if (!api) return undefined;
+        const update = () => setVoices(api.getVoices());
+        update();
+        api.addEventListener?.('voiceschanged', update);
+        return () => api.removeEventListener?.('voiceschanged', update);
+      }, []);
+      return [...voices].sort((a, b) => Number(/^zh/i.test(b.lang)) - Number(/^zh/i.test(a.lang)) || a.name.localeCompare(b.name));
+    }
+
+    /** Split long text at sentence ends: some engines stop on very long utterances. */
+    function speechChunks(text) {
+      const parts = String(text ?? '').match(/[^。！？!?…\n]+[。！？!?…]*|\n/gu) ?? [];
+      const chunks = [];
+      let buffer = '';
+      for (const part of parts) {
+        if (part === '\n') continue;
+        if ((buffer + part).length > 120 && buffer.length > 0) {
+          chunks.push(buffer);
+          buffer = '';
+        }
+        buffer += part;
+      }
+      if (buffer.trim().length > 0) chunks.push(buffer);
+      return chunks;
+    }
+
+    /**
+     * Speak plan segments one after another, each with its speaker's voice.
+     * @param {Array<{ cardId: string|null, text: string }>} segments
+     * @param {() => void} onEnd called once, when done or cancelled.
+     */
+    function speakSegments(segments, onEnd) {
+      const api = speechApi();
+      if (!api) {
+        onEnd();
+        return;
+      }
+      api.cancel();
+      const settings = loadVoiceSettings();
+      const voices = api.getVoices();
+      const queue = [];
+      for (const segment of segments) {
+        const own = segment.cardId === null ? null : settings.cards[segment.cardId] ?? null;
+        const voiceName = own?.voice || settings.prefs.narrator;
+        const voice = voices.find((item) => item.voiceURI === voiceName || item.name === voiceName) ?? null;
+        for (const chunk of speechChunks(segment.text)) {
+          const utterance = new window.SpeechSynthesisUtterance(chunk);
+          if (voice !== null) utterance.voice = voice;
+          utterance.lang = voice?.lang ?? 'zh-CN';
+          utterance.rate = Number.isFinite(own?.rate) ? own.rate : 1;
+          utterance.pitch = Number.isFinite(own?.pitch) ? own.pitch : 1;
+          queue.push(utterance);
+        }
+      }
+      if (queue.length === 0) {
+        onEnd();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        onEnd();
+      };
+      const last = queue.at(-1);
+      last.onend = finish;
+      for (const utterance of queue) {
+        utterance.onerror = finish;
+        api.speak(utterance);
+      }
+    }
+
+    function SpeakerIcon({ active }) {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+        h('path', { d: 'M2.5 6v4h2.6L8.5 13V3L5.1 6z' }),
+        active
+          ? h('path', { d: 'M11 5.5v5M13 4v8' })
+          : h('path', { d: 'M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 3.9a5.8 5.8 0 0 1 0 8.2' }));
+    }
+
+    /**
+     * Action under each finished assistant reply in a conversation with a
+     * mounted persona: read it aloud, each character with its own voice.
+     */
+    function VoiceAction(props) {
+      const state = useStore();
+      const { sessionId, messageId } = props ?? {};
+      const conversation = typeof sessionId === 'string' ? state.conversations[sessionId] ?? null : null;
+      const members = conversation?.members ?? state.data?.global?.members ?? [];
+      const speaking = state.speaking?.messageId === messageId && state.speaking?.sessionId === sessionId;
+      if (!speechApi() || typeof messageId !== 'string' || members.length === 0) return null;
+      const toggle = async () => {
+        if (speaking) {
+          speechApi()?.cancel();
+          patch({ speaking: null });
+          return;
+        }
+        patch({ speaking: { sessionId, messageId } });
+        try {
+          const dialogue = loadVoiceSettings().prefs.dialogue ? '1' : '0';
+          const response = await fetch(`${API}/speech?sessionId=${encodeURIComponent(sessionId)}&messageId=${encodeURIComponent(messageId)}&dialogue=${dialogue}`, { cache: 'no-store', credentials: 'same-origin' });
+          const data = await response.json();
+          if (data?.ok !== true) throw new Error(data?.message ?? data?.error ?? `HTTP ${response.status}`);
+          speakSegments(data.segments, () => {
+            if (snapshot.speaking?.messageId === messageId) patch({ speaking: null });
+          });
+        } catch (caught) {
+          patch({ speaking: null });
+          toastError(`朗读失败：${String(caught?.message ?? caught)}`);
+        }
+      };
+      const label = speaking ? '停止朗读' : '用角色的声音朗读';
+      return h('button', {
+        type: 'button',
+        title: label,
+        'aria-label': label,
+        'data-persona-voice': '',
+        ...(speaking ? { 'data-action-ongoing': '' } : {}),
+        onClick: () => { void toggle(); },
+        style: { ...buttonStyle('ghost'), padding: '2px 6px', display: 'inline-flex', alignItems: 'center', color: speaking ? COLORS.accent : COLORS.muted },
+      }, h(SpeakerIcon, { active: speaking }));
+    }
+
+    /** Per-character voice, rate and pitch (saved on this device). */
+    function VoiceFields(props) {
+      const { cardId, sample } = props;
+      const voices = useVoices();
+      const [value, setValue] = React.useState(() => loadVoiceSettings().cards[cardId] ?? { voice: '', rate: 1, pitch: 1 });
+      if (!speechApi()) return null;
+      const update = (next) => {
+        const merged = { ...value, ...next };
+        setValue(merged);
+        const settings = loadVoiceSettings();
+        saveVoiceSettings({ ...settings, cards: { ...settings.cards, [cardId]: merged } });
+      };
+      return field('朗读声音（保存在这台设备上）', h('div', { 'data-persona-voice-fields': '', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+        h('select', {
+          value: value.voice ?? '',
+          'aria-label': '朗读声音',
+          onChange: (event) => update({ voice: event.target.value }),
+          style: { ...inputStyle(), width: 'auto', maxWidth: 260 },
+        },
+        h('option', { value: '' }, '默认声音'),
+        ...voices.map((voice) => h('option', { key: voice.voiceURI, value: voice.voiceURI }, `${voice.name}（${voice.lang}）`))),
+        h('label', { style: { font, fontSize: 12, color: COLORS.muted, display: 'flex', gap: 4, alignItems: 'center' } }, '语速',
+          h('input', { type: 'range', min: 0.5, max: 2, step: 0.1, value: value.rate ?? 1, 'aria-label': '语速', onChange: (event) => update({ rate: Number(event.target.value) }) })),
+        h('label', { style: { font, fontSize: 12, color: COLORS.muted, display: 'flex', gap: 4, alignItems: 'center' } }, '音调',
+          h('input', { type: 'range', min: 0, max: 2, step: 0.1, value: value.pitch ?? 1, 'aria-label': '音调', onChange: (event) => update({ pitch: Number(event.target.value) }) })),
+        h('button', { type: 'button', style: buttonStyle(), onClick: () => speakSegments([{ cardId, text: sample }], () => {}) }, '试听')));
+    }
+
+    /** Settings: read-aloud preferences (this device). */
+    function VoiceSettingsBlock() {
+      const voices = useVoices();
+      const [prefs, setPrefs] = React.useState(() => loadVoiceSettings().prefs);
+      const update = (next) => {
+        const merged = { ...prefs, ...next };
+        setPrefs(merged);
+        saveVoiceSettings({ ...loadVoiceSettings(), prefs: merged });
+      };
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+        h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '朗读'),
+        h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
+          '挂载了人格的对话里，每条回复下方有一个喇叭：用这个角色的声音读出来，群聊里每个角色各用各的声音。每个角色的声音在卡片编辑器里选；这些设置只保存在这台设备上。'),
+        h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+          h('input', { type: 'checkbox', checked: prefs.dialogue !== false, onChange: (event) => update({ dialogue: event.target.checked }) }),
+          '只读台词（有引号时只读引号里的话；括号和星号里的动作描写不读）'),
+        h('label', { style: { font, fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' } },
+          '旁白 / 未设置角色的声音',
+          h('select', { value: prefs.narrator ?? '', 'aria-label': '旁白声音', onChange: (event) => update({ narrator: event.target.value }), style: { ...inputStyle(), width: 'auto', maxWidth: 260 } },
+            h('option', { value: '' }, '默认声音'),
+            ...voices.map((voice) => h('option', { key: voice.voiceURI, value: voice.voiceURI }, `${voice.name}（${voice.lang}）`)))));
+    }
+
     function QuickMountPanel() {
       const state = useStore();
       const [name, setName] = React.useState('');
@@ -1961,6 +2162,7 @@ window.__ModuleLoader__.load({
                     ? '模型精查：每轮结束时让当前模型对照人设（身份、性格、语气、禁忌）审一遍回复，能抓到性格跑偏这类规则看不出的出戏；每轮多一次短调用，回合结束会晚一两秒；模型不可用时自动退回本地规则。'
                     : '本地规则在每轮结束时检查（自称 AI、助手腔、文档格式、替你说话），不额外调用模型；性格跑偏这类出戏要开「模型精查」才能发现。',
                   ' 重写是追加一条新回复，出戏的那条仍留在记录里；想彻底替换，用回复下方的「分支」。')),
+              speechApi() ? h(VoiceSettingsBlock) : null,
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                 h('div', { style: { font, fontSize: 13, fontWeight: 600 } }, '注入预算'),
                 h('div', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -2922,6 +3124,7 @@ window.__ModuleLoader__.load({
             }))),
             !isNew && !isDraftCard ? h(CardUserFields, { cardId }) : null,
             !isNew && !isDraftCard ? h(PortraitFields, { cardId }) : null,
+            !isNew && !isDraftCard ? h(VoiceFields, { cardId, sample: (greetings[0] || `你好，我是${draft.name}。`).slice(0, 80) }) : null,
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                 h('span', { style: { font, fontSize: 12, color: COLORS.muted } },
@@ -3158,6 +3361,19 @@ window.__ModuleLoader__.load({
             }, QuickMountPanel);
           } catch (error) {
             console.warn('[dsh-persona] could not register the quick mount panel:', error);
+            return () => {};
+          }
+        });
+
+        ctx.slots.inject('conversation.chat.assistant-actions', () => {
+          try {
+            return ctx.slots.register({
+              name: 'conversation.chat.assistant-actions',
+              id: 'dsh-persona-voice',
+              order: 25,
+            }, VoiceAction);
+          } catch (error) {
+            console.warn('[dsh-persona] could not register the read-aloud action:', error);
             return () => {};
           }
         });
