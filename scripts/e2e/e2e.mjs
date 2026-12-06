@@ -77,7 +77,10 @@ function makeAgent(id) {
   const agent = {
     id,
     steered,
+    followups: [],
+    status: 'idle',
     steer: (message) => steered.push(message),
+    followup(message) { this.followups.push(message); },
     session: { header: {}, inheritedEventCount: 0, ownEvents: () => events },
     ctx: {
       ...scope,
@@ -139,7 +142,7 @@ const hostCtx = {
 };
 
 const host = await import(join(pluginDir, 'index.js'));
-host.apply(hostCtx);
+const hostApi = host.apply(hostCtx);
 check('host registers route', typeof routeHandler === 'function');
 
 const server = createServer((req, res) => routeHandler(req, res));
@@ -500,6 +503,32 @@ check('followGlobal restores global persona', sections.get('sess-other').text().
   await action({ action: 'saveWorldBook', book: { id: imported.book.id, enabled: false } });
   check('disabled world book leaves the prompt', !sections.get('sess-story').text().includes('禁止点灯'));
   await action({ action: 'saveWorldBook', book: { id: imported.book.id, enabled: true } });
+}
+
+// Proactive messages: off by default; once per silence, quiet hours, daily cap.
+{
+  const proAgent = agentsList.find((candidate) => candidate.id === 'sess-story');
+  const at = (hour, minutes = 0) => { const date = new Date(); date.setHours(hour, minutes, 0, 0); return date.getTime(); };
+  const later = at(15) + 24 * 3600000; // tomorrow afternoon: never quiet hours, a fresh daily count
+  check('proactive is off by default', hostApi.proactiveTick(later).length === 0 && proAgent.followups.length === 0);
+  const turnedOn = await action({ action: 'setProactive', sessionId: 'sess-story', enabled: true, minutes: 30 });
+  check('proactive can be turned on', turnedOn.story?.proactive?.enabled === true && turnedOn.story.proactive.minutes === 30, JSON.stringify(turnedOn.story?.proactive));
+  check('proactive fires after the silence', hostApi.proactiveTick(later).includes('sess-story') && proAgent.followups.length === 1
+    && proAgent.followups[0].content[0].text.includes('主动消息') && proAgent.followups[0].source.kind === 'dsh-persona', JSON.stringify(proAgent.followups[0]).slice(0, 200));
+  check('only once per silence', hostApi.proactiveTick(later + 3600000).length === 0);
+  for (const scope of [proAgent.ctx]) scope.emit('agent/inbox/inserted', { agent: proAgent, message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '我回来了' }] } });
+  check('not before the silence is long enough', hostApi.proactiveTick(Date.now() + 10 * 60000).length === 0);
+  const night = at(2) + 24 * 3600000;
+  check('quiet hours hold it back', hostApi.proactiveTick(night).length === 0);
+  await action({ action: 'setProactive', sessionId: 'sess-story', quiet: false });
+  check('quiet hours can be turned off', hostApi.proactiveTick(night).length === 1);
+  proAgent.status = 'running';
+  for (const scope of [proAgent.ctx]) scope.emit('agent/inbox/inserted', { agent: proAgent, message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '在吗' }] } });
+  check('never interrupts a running turn', hostApi.proactiveTick(later + 7200000).length === 0);
+  proAgent.status = 'idle';
+  check('daily cap of three', hostApi.proactiveTick(later + 7200000).length === 1
+    && (() => { proAgent.ctx.emit('agent/inbox/inserted', { agent: proAgent, message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '嗯' }] } }); return hostApi.proactiveTick(later + 10800000).length === 0; })());
+  await action({ action: 'setProactive', sessionId: 'sess-story', enabled: false });
 }
 
 // Portraits: upload expressions, switch by what the character just said.

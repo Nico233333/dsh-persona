@@ -107,6 +107,13 @@ lore 用「历史 + 待处理消息」做关键词匹配；开场白只在第一
   再加上剧情记录员记下的头衔；
 - **时间线**：`cardTimeline()` 合并版本（可恢复）、成长建议、记忆，按时间倒序。
 
+### 主动消息
+
+`story.proactive = {enabled, minutes, quiet, sentToday, day}`（默认关）。Host 每 60 秒 `proactive.tick()`：对已挂载、空闲（`agent.status === 'idle'`）
+且沉默超过设定分钟数的对话，用 `agent.followup(pluginMessage(...))` 唤起一轮，让角色先开口。`agent/status` idle 记沉默起点，
+用户消息（`agent/inbox/inserted`，source 不是本插件）解除「已发、等回话」；夜间按 Host 本地时间判断，每天计数按本地日期。
+插件来源的消息在 dsh 里显示成上下文提示，不是用户气泡。
+
 ### 朗读
 
 客户端在 `conversation.chat.assistant-actions` 注册喇叭按钮（拿到 `messageId`），向 `/speech` 要朗读计划：

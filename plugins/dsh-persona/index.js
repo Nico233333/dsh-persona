@@ -22,7 +22,7 @@ import { SECTION_KEYS, joinGreetings, normalizeOptions, renderGroup, renderPerso
 import { extractDocument, htmlToText } from './lib/ingest.js';
 import {
   StoryStore, activeSituation, affectionLabel, conditionVars, detectOoc, evalCondition,
-  parseConditions, parseSituations, rewriteInstruction,
+  normalizeProactive, parseConditions, parseSituations, rewriteInstruction,
 } from './lib/story.js';
 import { readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -1912,6 +1912,20 @@ async function applyAction(deps, body) {
       deps.portraits?.forgetCard(cardId);
       break;
     }
+    case 'setProactive': {
+      if (sessionId === undefined) return { ok: false, error: 'session-id-required' };
+      deps.stories.update(sessionId, (story) => {
+        story.proactive = normalizeProactive({
+          ...story.proactive,
+          ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+          ...(Number.isFinite(body.minutes) ? { minutes: body.minutes } : {}),
+          ...(typeof body.quiet === 'boolean' ? { quiet: body.quiet } : {}),
+        });
+      });
+      deps.proactive?.reset(sessionId);
+      resultExtra = { story: deps.storyRuntime.view(sessionId) };
+      break;
+    }
     case 'savePortraits': {
       if (cardId === undefined || !store.hasPersona(cardId) || deps.portraits === undefined) return { ok: false, error: 'card-not-found' };
       resultExtra = { items: deps.portraits.save(cardId, Array.isArray(body.items) ? body.items : []) };
@@ -2885,6 +2899,7 @@ export function apply(ctx) {
         keptAt: story.keptAt,
         user: story.user,
         ooc: story.ooc,
+        proactive: { enabled: story.proactive.enabled, minutes: story.proactive.minutes, quiet: story.proactive.quiet },
         forkedFrom: story.forkedFrom,
         members: cards.map((card) => ({
           id: card.id,
@@ -2919,6 +2934,73 @@ export function apply(ctx) {
    * @param {any} agent live agent.
    * @returns {boolean} whether the agent now carries the section.
    */
+  /**
+   * 角色主动找你: when the user has been silent for the conversation's chosen
+   * number of minutes after a reply, wake the idle agent with a follow-up
+   * asking the character to reach out first. Once per silence (the user must
+   * speak before the next one), at most 3 a day, none in quiet hours
+   * (23:00–08:00 on the host clock) unless turned off. Only live agents.
+   */
+  const proactive = {
+    /** @type {Map<string, { idleSince: number, waiting: boolean }>} */
+    tracks: new Map(),
+    track(sessionId) {
+      let entry = this.tracks.get(sessionId);
+      if (entry === undefined) {
+        entry = { idleSince: Date.now(), waiting: false };
+        this.tracks.set(sessionId, entry);
+      }
+      return entry;
+    },
+    onIdle(sessionId) { this.track(sessionId).idleSince = Date.now(); },
+    onUser(sessionId) {
+      const entry = this.track(sessionId);
+      entry.waiting = false;
+      entry.idleSince = Date.now();
+    },
+    reset(sessionId) { this.tracks.delete(sessionId); },
+    tick(now = Date.now()) {
+      const fired = [];
+      for (const sessionId of agentDisposers.keys()) {
+        if (!stories.has(sessionId)) continue;
+        const story = stories.get(sessionId);
+        if (!story.proactive.enabled || story.replies === 0) continue;
+        const agent = liveAgent(sessionId);
+        if (agent === null || agent.status !== 'idle' || typeof agent.followup !== 'function') continue;
+        const entry = this.track(sessionId);
+        if (entry.waiting || now - entry.idleSince < story.proactive.minutes * 60000) continue;
+        const date = new Date(now);
+        const hour = date.getHours();
+        if (story.proactive.quiet && (hour >= 23 || hour < 8)) continue;
+        const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        const sentToday = story.proactive.day === day ? story.proactive.sentToday : 0;
+        if (sentToday >= 3) continue;
+        const cards = mountedCards(sessionId);
+        if (cards.length === 0) continue;
+        const user = storyOptions({ store, stories }, sessionId, cards).userName || '用户';
+        const names = cards.map((card) => card.name);
+        const silent = Math.round((now - entry.idleSince) / 60000);
+        const who = names.length > 1 ? `群里最想说话的那个角色（${names.join('、')}之一）` : `「${names[0]}」`;
+        entry.waiting = true;
+        stories.update(sessionId, (next) => { next.proactive = { ...next.proactive, day, sentToday: sentToday + 1 }; });
+        try {
+          agent.followup(pluginMessage(`【人格插件 · 主动消息】${user}已经 ${silent} 分钟没有说话了。请以${who}的身份，按当前的剧情、关系和心情，自然地主动给${user}发一条消息：可以是关心、分享刚发生的事、想念，或接着之前的话题。简短，像真人发消息；不要提到插件、提醒或时间机制。`));
+          fired.push(sessionId);
+        } catch (error) {
+          logger.warn?.(`dsh-persona: proactive message failed: ${String(error?.message ?? error)}`);
+        }
+      }
+      return fired;
+    },
+  };
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      try { proactive.tick(); } catch (error) { logger.warn?.(`dsh-persona: proactive tick failed: ${String(error?.message ?? error)}`); }
+    }, 60000);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }, 'dsh-persona: proactive messages');
+
   function attachAgent(agent) {
     if (agent === undefined || agent === null || agent.ctx === undefined) return false;
     if (agentDisposers.has(agent.id)) return true;
@@ -2946,6 +3028,7 @@ export function apply(ctx) {
           try {
             const text = userTextOf([payload?.message]);
             if (text.length > 0) lastUserText.set(agent.id, text);
+            if (payload?.message?.source?.kind !== 'dsh-persona' && text.length > 0) proactive.onUser(agent.id);
           } catch {
             /* prompt bookkeeping must never disturb the inbox */
           }
@@ -2964,6 +3047,7 @@ export function apply(ctx) {
         // block or fail a turn.
         const statusDispose = agent.ctx.on('agent/status', (payload) => {
           if (payload?.status !== 'idle') return;
+          proactive.onIdle(agent.id);
           try {
             storyRuntime.onIdle(agent);
           } catch (error) {
@@ -3082,6 +3166,7 @@ export function apply(ctx) {
                 stories,
                 worlds,
                 portraits,
+                proactive,
                 storyRuntime,
                 logger,
                 isAttached: (id) => agentDisposers.has(id),
@@ -3405,4 +3490,6 @@ export function apply(ctx) {
   });
 
   logger.info?.(`dsh-persona: store at ${store.root}`);
+  // Test hook: lets the e2e suite drive the proactive timer.
+  return { proactiveTick: (now) => proactive.tick(now) };
 }
